@@ -1,0 +1,6 @@
+{
+  "name": "PulseEMR - Hospital Workflow & Smart Autocomplete EMR",
+  "description": "Complete hospital EMR workflow pipeline from patient arrival to discharge with intelligent autocomplete engine across front desk, nurse triage, doctor consultation, pharmacy, and laboratory.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

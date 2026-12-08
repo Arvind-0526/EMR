@@ -1,0 +1,550 @@
+<?php
+if (file_exists(__DIR__ . '/config.php')) {
+    require_once __DIR__ . '/config.php';
+} elseif (file_exists(__DIR__ . '/../config.php')) {
+    require_once __DIR__ . '/../config.php';
+} else {
+    require_once 'config.php';
+}
+
+$pdo = getDbConnection();
+$method = $_SERVER['REQUEST_METHOD'];
+$action = $_GET['action'] ?? '';
+
+function ensureConsultationSchema(PDO $pdo): void {
+    static $checked = false;
+    if ($checked) return;
+    $checked = true;
+    try {
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `doctor_prescription_favorites` (
+                `id` VARCHAR(64) PRIMARY KEY,
+                `hospital_id` VARCHAR(50) NULL,
+                `doctor_id` VARCHAR(64) NOT NULL,
+                `doctor_name` VARCHAR(150) DEFAULT '',
+                `name` VARCHAR(150) NOT NULL,
+                `items_json` JSON NOT NULL,
+                `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+                `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                INDEX `idx_rx_fav_doctor` (`doctor_id`, `hospital_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `referrals` (
+                `id` VARCHAR(64) PRIMARY KEY,
+                `hospital_id` VARCHAR(50) NULL,
+                `consultation_id` INT NULL,
+                `patient_id` VARCHAR(50) NOT NULL,
+                `referring_doctor_id` VARCHAR(64) NULL,
+                `referring_doctor` VARCHAR(150) NOT NULL,
+                `department` VARCHAR(120) NOT NULL,
+                `specialist_id` VARCHAR(64) NULL,
+                `specialist_name` VARCHAR(150) NOT NULL DEFAULT '',
+                `reasons_json` JSON NULL,
+                `notes` TEXT NULL,
+                `status` ENUM('Pending', 'Sent', 'Accepted', 'Completed') NOT NULL DEFAULT 'Sent',
+                `referred_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+                INDEX `idx_ref_patient` (`patient_id`),
+                INDEX `idx_ref_consult` (`consultation_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `follow_ups` (
+                `id` BIGINT AUTO_INCREMENT PRIMARY KEY,
+                `consultation_id` INT NULL,
+                `patient_id` VARCHAR(50) NOT NULL,
+                `doctor_id` VARCHAR(64) NULL,
+                `scheduled_date` DATE NOT NULL,
+                `scheduled_time` VARCHAR(30) DEFAULT '10:30 AM',
+                `doctor` VARCHAR(150) NOT NULL,
+                `reason` TEXT NULL,
+                `instructions` TEXT NULL,
+                `bring_check_note` TEXT NULL,
+                `interval_label` VARCHAR(40) NULL,
+                `timezone` VARCHAR(100) NULL,
+                `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `discharges` (
+                `id` BIGINT AUTO_INCREMENT PRIMARY KEY,
+                `consultation_id` INT NULL,
+                `patient_id` VARCHAR(50) NOT NULL,
+                `doctor_id` VARCHAR(64) NULL,
+                `discharged_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+                `discharged_by` VARCHAR(150) NOT NULL,
+                `discharge_condition` VARCHAR(60) NOT NULL,
+                `outcome_status` VARCHAR(60) NULL,
+                `discharge_advice` JSON NULL,
+                `additional_instructions` TEXT NULL,
+                `diet_advice` TEXT NULL,
+                `emergency_instructions` TEXT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
+
+        $consultCols = getTableColumns($pdo, 'consultations', true);
+        if (!empty($consultCols)) {
+            if (!in_array('consultation_uid', $consultCols, true)) {
+                $pdo->exec("ALTER TABLE `consultations` ADD COLUMN `consultation_uid` VARCHAR(64) NULL AFTER `id`");
+            }
+            if (!in_array('doctor_id', $consultCols, true)) {
+                $pdo->exec("ALTER TABLE `consultations` ADD COLUMN `doctor_id` VARCHAR(64) NULL AFTER `patient_id`");
+            }
+            if (!in_array('hospital_id', $consultCols, true)) {
+                $pdo->exec("ALTER TABLE `consultations` ADD COLUMN `hospital_id` VARCHAR(50) NULL AFTER `doctor_id`");
+            }
+            if (!in_array('status', $consultCols, true)) {
+                $pdo->exec("ALTER TABLE `consultations` ADD COLUMN `status` VARCHAR(20) NOT NULL DEFAULT 'DRAFT' AFTER `next_route`");
+            }
+            if (!in_array('outcome_type', $consultCols, true)) {
+                $pdo->exec("ALTER TABLE `consultations` ADD COLUMN `outcome_type` VARCHAR(30) NULL AFTER `status`");
+            }
+        }
+
+        $rxCols = getTableColumns($pdo, 'prescriptions', true);
+        if (!empty($rxCols)) {
+            if (!in_array('quantity', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `quantity` VARCHAR(60) NULL AFTER `duration`");
+            }
+            if (!in_array('quantity_manual_override', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `quantity_manual_override` TINYINT(1) NOT NULL DEFAULT 0 AFTER `quantity`");
+            }
+            if (!in_array('doctor_id', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `doctor_id` VARCHAR(64) NULL AFTER `patient_id`");
+            }
+            if (!in_array('sort_order', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `sort_order` INT NOT NULL DEFAULT 0 AFTER `instructions`");
+            }
+        }
+    } catch (Throwable $e) {
+        // Non-fatal fallback if database user lacks DDL permissions
+    }
+}
+ensureConsultationSchema($pdo);
+
+// Doctor Prescription Favorites Endpoints
+if ($action === 'favorites' && $method === 'GET') {
+    $doctorId = trim($_GET['doctorId'] ?? '');
+    $hospitalId = trim($_GET['hospitalId'] ?? '');
+    if ($doctorId === '') {
+        jsonResponse(['success' => true, 'favorites' => []]);
+    }
+    $sql = 'SELECT * FROM doctor_prescription_favorites WHERE doctor_id = :docId';
+    $params = [':docId' => $doctorId];
+    if ($hospitalId !== '') {
+        $sql .= ' AND (hospital_id = :hospId OR hospital_id IS NULL OR hospital_id = "")';
+        $params[':hospId'] = $hospitalId;
+    }
+    $sql .= ' ORDER BY updated_at DESC';
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
+    $rows = array_map(function ($row) {
+        return [
+            'id' => $row['id'],
+            'doctorId' => $row['doctor_id'],
+            'doctorName' => $row['doctor_name'] ?? '',
+            'hospitalId' => $row['hospital_id'] ?? null,
+            'name' => $row['name'],
+            'items' => json_decode($row['items_json'] ?? '[]', true) ?: [],
+            'createdAt' => $row['created_at'],
+            'updatedAt' => $row['updated_at'],
+        ];
+    }, $stmt->fetchAll());
+    jsonResponse(['success' => true, 'favorites' => $rows]);
+}
+
+if ($action === 'save_favorite' && $method === 'POST') {
+    $input = getJsonInput();
+    $favId = trim($input['id'] ?? '') ?: ('FAV-' . time() . '-' . rand(100, 999));
+    $doctorId = trim($input['doctorId'] ?? '');
+    $doctorName = trim($input['doctorName'] ?? '');
+    $hospitalId = trim($input['hospitalId'] ?? '');
+    $name = trim($input['name'] ?? '');
+    $items = $input['items'] ?? [];
+
+    if ($doctorId === '' || $name === '' || !is_array($items) || empty($items)) {
+        jsonResponse(['success' => false, 'error' => 'Doctor ID, favorite name, and at least one medicine item are required'], 400);
+    }
+
+    $stmt = $pdo->prepare('
+        INSERT INTO doctor_prescription_favorites (id, hospital_id, doctor_id, doctor_name, name, items_json)
+        VALUES (:id, :hosp, :docId, :docName, :name, :items)
+        ON DUPLICATE KEY UPDATE
+            name = VALUES(name),
+            doctor_name = VALUES(doctor_name),
+            items_json = VALUES(items_json),
+            updated_at = CURRENT_TIMESTAMP
+    ');
+    $stmt->execute([
+        ':id' => $favId,
+        ':hosp' => $hospitalId ?: null,
+        ':docId' => $doctorId,
+        ':docName' => $doctorName,
+        ':name' => $name,
+        ':items' => json_encode($items),
+    ]);
+
+    jsonResponse(['success' => true, 'id' => $favId]);
+}
+
+if ($action === 'delete_favorite' && ($method === 'DELETE' || $method === 'POST')) {
+    $input = $method === 'POST' ? getJsonInput() : [];
+    $favId = trim($_GET['id'] ?? $input['id'] ?? '');
+    $doctorId = trim($_GET['doctorId'] ?? $input['doctorId'] ?? '');
+    if ($favId === '') {
+        jsonResponse(['success' => false, 'error' => 'Favorite ID is required'], 400);
+    }
+    if ($doctorId !== '') {
+        $stmt = $pdo->prepare('DELETE FROM doctor_prescription_favorites WHERE id = :id AND doctor_id = :docId');
+        $stmt->execute([':id' => $favId, ':docId' => $doctorId]);
+    } else {
+        $stmt = $pdo->prepare('DELETE FROM doctor_prescription_favorites WHERE id = :id');
+        $stmt->execute([':id' => $favId]);
+    }
+    jsonResponse(['success' => true]);
+}
+
+if ($method !== 'POST') {
+    jsonResponse(['success' => false, 'error' => 'Method not allowed'], 405);
+}
+
+$input = getJsonInput();
+$patientId = $input['patientId'] ?? '';
+$data = $input['data'] ?? [];
+$nextRoute = $input['nextRoute'] ?? 'NONE';
+
+if (!$patientId) {
+    jsonResponse(['success' => false, 'error' => 'Patient ID is required'], 400);
+}
+
+$consultationUid = trim($data['consultationId'] ?? '') ?: ('CONS-' . $patientId . '-' . time());
+$doctorId = trim($data['doctorId'] ?? '') ?: null;
+$doctorName = trim($data['doctor'] ?? $data['consultedBy'] ?? 'Attending Doctor');
+$hospitalId = trim($data['hospitalId'] ?? '') ?: null;
+$draftStatus = $nextRoute === 'NONE' ? 'DRAFT' : 'SUBMITTED';
+$outcomeType = $data['outcomeType'] ?? null;
+
+$pdo->beginTransaction();
+try {
+    // 1. Upsert active consultation matching consultation_uid if it exists, else insert
+    $stmtExisting = $pdo->prepare('SELECT id FROM consultations WHERE consultation_uid = :uid AND patient_id = :pid LIMIT 1');
+    $stmtExisting->execute([':uid' => $consultationUid, ':pid' => $patientId]);
+    $existingRow = $stmtExisting->fetch();
+
+    if ($existingRow) {
+        $consultationId = (int)$existingRow['id'];
+        $stmtUpd = $pdo->prepare('
+            UPDATE consultations
+            SET doctor_id = :docId,
+                hospital_id = :hospId,
+                doctor_name = :doc,
+                chief_complaint = :cc,
+                history_of_present_illness = :hpi,
+                clinical_examination = :exam,
+                doctor_notes = :notes,
+                treatment_plan = :plan,
+                general_advice = :adv,
+                next_route = :route,
+                status = :status,
+                outcome_type = :outType
+            WHERE id = :cid
+        ');
+        $stmtUpd->execute([
+            ':docId' => $doctorId,
+            ':hospId' => $hospitalId,
+            ':doc' => $doctorName,
+            ':cc' => $data['chiefComplaint'] ?? '',
+            ':hpi' => $data['historyOfPresentIllness'] ?? '',
+            ':exam' => $data['clinicalExamination'] ?? '',
+            ':notes' => $data['doctorNotes'] ?? '',
+            ':plan' => $data['treatmentPlan'] ?? '',
+            ':adv' => json_encode($data['generalAdvice'] ?? []),
+            ':route' => $nextRoute,
+            ':status' => $draftStatus,
+            ':outType' => $outcomeType,
+            ':cid' => $consultationId,
+        ]);
+    } else {
+        $stmt = $pdo->prepare('
+            INSERT INTO consultations (
+                consultation_uid, patient_id, doctor_id, hospital_id, doctor_name, chief_complaint,
+                history_of_present_illness, clinical_examination, doctor_notes, treatment_plan,
+                general_advice, consulted_at, next_route, status, outcome_type
+            ) VALUES (
+                :uid, :pid, :docId, :hospId, :doc, :cc, :hpi, :exam, :notes, :plan, :adv, NOW(), :route, :status, :outType
+            )
+        ');
+        $stmt->execute([
+            ':uid' => $consultationUid,
+            ':pid' => $patientId,
+            ':docId' => $doctorId,
+            ':hospId' => $hospitalId,
+            ':doc' => $doctorName,
+            ':cc' => $data['chiefComplaint'] ?? '',
+            ':hpi' => $data['historyOfPresentIllness'] ?? '',
+            ':exam' => $data['clinicalExamination'] ?? '',
+            ':notes' => $data['doctorNotes'] ?? '',
+            ':plan' => $data['treatmentPlan'] ?? '',
+            ':adv' => json_encode($data['generalAdvice'] ?? []),
+            ':route' => $nextRoute,
+            ':status' => $draftStatus,
+            ':outType' => $outcomeType,
+        ]);
+        $consultationId = (int)$pdo->lastInsertId();
+    }
+
+    // 2. Replace Diagnoses (ICD-10) for this consultation
+    $pdo->prepare('DELETE FROM diagnoses WHERE consultation_id = :cid')->execute([':cid' => $consultationId]);
+    if (!empty($data['diagnoses']) && is_array($data['diagnoses'])) {
+        $stmtD = $pdo->prepare('
+            INSERT INTO diagnoses (consultation_id, patient_id, code, name, type, notes)
+            VALUES (:cid, :pid, :code, :name, :type, :notes)
+        ');
+        foreach ($data['diagnoses'] as $diag) {
+            $stmtD->execute([
+                ':cid' => $consultationId,
+                ':pid' => $patientId,
+                ':code' => $diag['code'] ?? 'R69',
+                ':name' => $diag['name'] ?? 'Illness',
+                ':type' => $diag['type'] ?? 'Primary',
+                ':notes' => $diag['notes'] ?? '',
+            ]);
+        }
+    }
+
+    // 3. Replace Prescriptions for this consultation (preserve Draft vs Pending status)
+    $pdo->prepare('DELETE FROM prescriptions WHERE consultation_id = :cid')->execute([':cid' => $consultationId]);
+    if (!empty($data['prescriptions']) && is_array($data['prescriptions'])) {
+        $rxRowStatus = $nextRoute === 'NONE' ? 'Draft' : 'Pending';
+        $stmtRx = $pdo->prepare('
+            INSERT INTO prescriptions (
+                id, consultation_id, patient_id, doctor_id, medicine, strength, form,
+                dosage, frequency, duration, quantity, quantity_manual_override,
+                timing, route, instructions, sort_order, status
+            ) VALUES (
+                :id, :cid, :pid, :docId, :med, :str, :form,
+                :dos, :freq, :dur, :qty, :qtyMan,
+                :time, :route, :ins, :sortOrder, :status
+            )
+            ON DUPLICATE KEY UPDATE
+                consultation_id = VALUES(consultation_id),
+                doctor_id = VALUES(doctor_id),
+                medicine = VALUES(medicine),
+                strength = VALUES(strength),
+                form = VALUES(form),
+                dosage = VALUES(dosage),
+                frequency = VALUES(frequency),
+                duration = VALUES(duration),
+                quantity = VALUES(quantity),
+                quantity_manual_override = VALUES(quantity_manual_override),
+                timing = VALUES(timing),
+                route = VALUES(route),
+                instructions = VALUES(instructions),
+                sort_order = VALUES(sort_order),
+                status = VALUES(status)
+        ');
+        foreach ($data['prescriptions'] as $idx => $rx) {
+            $rxId = $rx['id'] ?? ('RX-' . time() . '-' . $idx . '-' . rand(100, 999));
+            $stmtRx->execute([
+                ':id' => $rxId,
+                ':cid' => $consultationId,
+                ':pid' => $patientId,
+                ':docId' => $rx['doctorId'] ?? $doctorId,
+                ':med' => $rx['medicine'] ?? 'Medicine',
+                ':str' => $rx['strength'] ?? '',
+                ':form' => $rx['form'] ?? 'Tablet',
+                ':dos' => $rx['dosage'] ?? '',
+                ':freq' => $rx['frequency'] ?? '',
+                ':dur' => $rx['duration'] ?? '',
+                ':qty' => $rx['quantity'] ?? '',
+                ':qtyMan' => !empty($rx['quantityManualOverride']) ? 1 : 0,
+                ':time' => $rx['timing'] ?? '',
+                ':route' => $rx['route'] ?? 'Oral',
+                ':ins' => $rx['instructions'] ?? '',
+                ':sortOrder' => (int)$idx,
+                ':status' => $rxRowStatus,
+            ]);
+        }
+    }
+
+    // 4. Lab Orders
+    if (!empty($data['labOrders']) && is_array($data['labOrders'])) {
+        $stmtL = $pdo->prepare('
+            INSERT INTO lab_orders (id, consultation_id, patient_id, test_name, category, urgency, ordered_by, ordered_at, status, results_json)
+            VALUES (:id, :cid, :pid, :name, :cat, :urg, :by, NOW(), "Ordered", :res)
+            ON DUPLICATE KEY UPDATE
+                consultation_id = VALUES(consultation_id),
+                urgency = VALUES(urgency)
+        ');
+        foreach ($data['labOrders'] as $lo) {
+            $loId = $lo['id'] ?? ('LAB-ORD-' . rand(1000, 9999));
+            $stmtL->execute([
+                ':id' => $loId,
+                ':cid' => $consultationId,
+                ':pid' => $patientId,
+                ':name' => $lo['testName'] ?? 'Lab Test',
+                ':cat' => $lo['category'] ?? 'General',
+                ':urg' => $lo['urgency'] ?? 'Routine',
+                ':by' => $doctorName,
+                ':res' => json_encode($lo['results'] ?? []),
+            ]);
+        }
+    }
+
+    // 5. Follow Up
+    if (!empty($data['followUp']) && !empty($data['followUp']['date'])) {
+        $fu = $data['followUp'];
+        $pdo->prepare('DELETE FROM follow_ups WHERE consultation_id = :cid')->execute([':cid' => $consultationId]);
+        $stmtFU = $pdo->prepare('
+            INSERT INTO follow_ups (
+                consultation_id, patient_id, doctor_id, scheduled_date, scheduled_time,
+                doctor, reason, instructions, bring_check_note, interval_label, timezone
+            ) VALUES (
+                :cid, :pid, :docId, :date, :time, :doc, :reason, :inst, :bring, :intervalLabel, :tz
+            )
+        ');
+        $stmtFU->execute([
+            ':cid' => $consultationId,
+            ':pid' => $patientId,
+            ':docId' => $fu['doctorId'] ?? $doctorId,
+            ':date' => $fu['date'],
+            ':time' => $fu['time'] ?? '10:30 AM',
+            ':doc' => $fu['doctor'] ?? $doctorName,
+            ':reason' => $fu['reason'] ?? '',
+            ':inst' => $fu['instructions'] ?? '',
+            ':bring' => $fu['bringCheckNote'] ?? '',
+            ':intervalLabel' => $fu['intervalLabel'] ?? '',
+            ':tz' => $fu['timezone'] ?? '',
+        ]);
+    }
+
+    // 6. Specialist Referral
+    if (!empty($data['referral']) && !empty($data['referral']['department'])) {
+        $ref = $data['referral'];
+        $refId = $ref['id'] ?? ('REF-' . $patientId . '-' . $consultationId);
+        $stmtRef = $pdo->prepare('
+            INSERT INTO referrals (
+                id, hospital_id, consultation_id, patient_id, referring_doctor_id, referring_doctor,
+                department, specialist_id, specialist_name, reasons_json, notes, status
+            ) VALUES (
+                :id, :hosp, :cid, :pid, :refDocId, :refDoc, :dept, :specId, :specName, :reasons, :notes, :status
+            )
+            ON DUPLICATE KEY UPDATE
+                department = VALUES(department),
+                specialist_id = VALUES(specialist_id),
+                specialist_name = VALUES(specialist_name),
+                reasons_json = VALUES(reasons_json),
+                notes = VALUES(notes),
+                status = VALUES(status)
+        ');
+        $stmtRef->execute([
+            ':id' => $refId,
+            ':hosp' => $ref['hospitalId'] ?? $hospitalId,
+            ':cid' => $consultationId,
+            ':pid' => $patientId,
+            ':refDocId' => $ref['referringDoctorId'] ?? $doctorId,
+            ':refDoc' => $ref['referringDoctor'] ?? $doctorName,
+            ':dept' => $ref['department'],
+            ':specId' => $ref['specialistId'] ?? null,
+            ':specName' => $ref['specialistName'] ?? '',
+            ':reasons' => json_encode($ref['reasons'] ?? []),
+            ':notes' => $ref['notes'] ?? '',
+            ':status' => $nextRoute === 'NONE' ? 'Pending' : 'Sent',
+        ]);
+    }
+
+    // 7. Discharge / Closure
+    if (!empty($data['discharge'])) {
+        $dc = $data['discharge'];
+        $pdo->prepare('DELETE FROM discharges WHERE consultation_id = :cid')->execute([':cid' => $consultationId]);
+        $stmtDC = $pdo->prepare('
+            INSERT INTO discharges (
+                consultation_id, patient_id, doctor_id, discharged_at, discharged_by,
+                discharge_condition, outcome_status, discharge_advice, additional_instructions,
+                diet_advice, emergency_instructions
+            ) VALUES (
+                :cid, :pid, :docId, NOW(), :by, :cond, :outStatus, :adv, :addInst, :diet, :emg
+            )
+        ');
+        $stmtDC->execute([
+            ':cid' => $consultationId,
+            ':pid' => $patientId,
+            ':docId' => $dc['doctorId'] ?? $doctorId,
+            ':by' => $dc['dischargedBy'] ?? $doctorName,
+            ':cond' => $dc['dischargeCondition'] ?? ($dc['outcomeStatus'] ?? 'Discharged'),
+            ':outStatus' => $dc['outcomeStatus'] ?? ($dc['dischargeCondition'] ?? 'Discharged'),
+            ':adv' => json_encode($dc['dischargeAdvice'] ?? []),
+            ':addInst' => $dc['additionalInstructions'] ?? '',
+            ':diet' => $dc['dietAdvice'] ?? '',
+            ':emg' => $dc['emergencyInstructions'] ?? '',
+        ]);
+    }
+
+    // 8. Update Patient Status
+    $newStatus = 'IN_CONSULTATION';
+    if ($nextRoute === 'PHARMACY') $newStatus = 'PHARMACY_PENDING';
+    elseif ($nextRoute === 'LAB') $newStatus = 'LAB_ORDERED';
+    elseif ($nextRoute === 'FOLLOW_UP') $newStatus = 'FOLLOW_UP_SCHEDULED';
+    elseif ($nextRoute === 'DISCHARGE') $newStatus = 'DISCHARGED';
+    elseif ($nextRoute === 'REFERRAL') $newStatus = 'COMPLETED';
+
+    $stmtU = $pdo->prepare('UPDATE patients SET status = :s WHERE id = :id');
+    $stmtU->execute([':s' => $newStatus, ':id' => $patientId]);
+
+    // 9. Timeline Event on submitted transitions
+    if ($nextRoute !== 'NONE') {
+        $tlId = 'TL-' . time() . '-' . rand(100, 999);
+        $stmtT = $pdo->prepare('
+            INSERT INTO timeline_events (id, patient_id, time, title, description, actor, role, stage)
+            VALUES (:id, :pid, :time, :title, :desc, :act, :role, :stage)
+        ');
+
+        $routeDesc = "Consultation recorded. Route: {$nextRoute}.";
+        if ($nextRoute === 'PHARMACY') $routeDesc = "Consultation completed. Prescription routed to hospital pharmacy.";
+        elseif ($nextRoute === 'LAB') $routeDesc = "Consultation completed. Diagnostic requisitions routed to laboratory.";
+        elseif ($nextRoute === 'FOLLOW_UP') $routeDesc = "Consultation completed. Follow-up visit scheduled.";
+        elseif ($nextRoute === 'REFERRAL') $routeDesc = "Consultation completed. Specialist referral issued.";
+        elseif ($nextRoute === 'DISCHARGE') $routeDesc = "Consultation completed. Discharge summary finalized.";
+
+        $stmtT->execute([
+            ':id' => $tlId,
+            ':pid' => $patientId,
+            ':time' => date('h:i A'),
+            ':title' => 'Doctor Consultation Completed',
+            ':desc' => $routeDesc,
+            ':act' => $doctorName,
+            ':role' => 'Doctor',
+            ':stage' => 'Consultation',
+        ]);
+    }
+
+    // 10. Audit Log (supports both legacy `user_name` and Phase 1 `actor_name` schema safely)
+    try {
+        $auditCols = getTableColumns($pdo, 'audit_logs', true);
+        if (in_array('actor_name', $auditCols, true)) {
+            $audit = $pdo->prepare('INSERT INTO audit_logs (actor_name, role, action, entity_type, entity_id, details) VALUES (:u, "Doctor", :act, "Patient", :pid, :det)');
+        } else {
+            $audit = $pdo->prepare('INSERT INTO audit_logs (user_name, role, action, patient_id, details) VALUES (:u, "Doctor", :act, :pid, :det)');
+        }
+        $audit->execute([
+            ':u' => $doctorName,
+            ':act' => $nextRoute === 'NONE' ? 'Consultation Draft Saved' : 'Consultation Completed',
+            ':pid' => $patientId,
+            ':det' => "Consultation {$consultationUid} ({$draftStatus}), route: {$nextRoute}",
+        ]);
+    } catch (Throwable $auditErr) {
+        // Non-fatal if audit schema differs
+    }
+
+    $pdo->commit();
+    jsonResponse([
+        'success' => true,
+        'message' => $nextRoute === 'NONE' ? 'Consultation draft saved' : 'Consultation saved successfully',
+        'consultationId' => $consultationUid,
+        'dbConsultationId' => $consultationId,
+        'status' => $newStatus,
+    ]);
+} catch (Throwable $e) {
+    $pdo->rollBack();
+    jsonResponse(['success' => false, 'error' => 'Failed to save consultation: ' . $e->getMessage()], 500);
+}

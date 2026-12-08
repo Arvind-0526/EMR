@@ -1,0 +1,609 @@
+# NexeraWe EMR — Phase 1 Technical Specification
+
+Document 01 · Admin Foundation · Production deployment · Single clinic or hospital
+
+Phase 1 will establish the secure administrative foundation for the NexeraWe EMR platform. It will be designed for real patient data, with a single clinic or hospital, centralized user administration, configurable permissions, a dynamic service and pricing catalogue, login/logout tracking, and the foundation for integrated billing.
+
+Phase 1 is the foundation, not the entire EMR. Doctor consultations, nursing workflows, laboratory processing, pharmacy inventory and full patient workflows will be implemented in later phases, but Phase 1 must provide the interfaces and data structures those modules will depend on.
+
+## 1. Scope and acceptance criteria
+
+Authentication and security
+
+Secure login/logout, session management, password reset, optional multi-factor authentication, account lockout controls and login history.
+
+User and staff management
+
+Add doctors, nurses, front desk staff, pharmacy staff, laboratory staff, billing staff and other configurable roles. Edit profiles, activate or deactivate accounts, and reset passwords.
+
+Role and permission management
+
+Enforce permissions in the backend for every protected operation, not just by hiding frontend buttons.
+
+Service catalogue and pricing
+
+Add and edit doctors, departments, consultation types, laboratory test definitions and other billable services. Keep versioned prices and an audit trail.
+
+Admin dashboard and reports
+
+Display user counts, account status, recent logins, configurable service counts and pricing changes. Add patient and revenue analytics when the corresponding operational modules become available.
+
+### Phase 1 acceptance criteria
+
+The phase is complete only when:
+
+- An authorized Admin can create a user, assign a role, edit their profile and deactivate their account.
+- A deactivated user cannot start a new session or continue using a revoked session.
+- Each role is restricted to its explicitly granted permissions.
+- A consultation fee can be changed without code changes, and historical price versions remain available.
+- Concurrent changes to the same record are handled safely.
+- Login/logout and privileged administrative changes produce searchable audit records.
+- Database backups can be restored successfully in a test environment.
+- Automated tests verify authorization, input validation, session security and core workflows.
+- No unresolved critical or high-severity security findings remain before production launch.
+
+## 2. System architecture
+
+Recommended stack, consistent with the planned NexeraWe EMR architecture:
+
+Frontend — React + TypeScript
+
+Vite · Tailwind CSS · Admin screens · Form validation
+
+API security and authorization
+
+Authentication · Permissions · Request validation · Rate limiting
+
+Backend — PHP REST API
+
+PHP 8.3+ · PDO prepared statements · Business services · Transactions
+
+Database — MySQL 8+ / compatible MariaDB
+
+Users · Roles · Services · Price history · Sessions · Audit trail
+
+Supporting infrastructure should include HTTPS, environment-based secrets, centralized error logging, encrypted backups, monitoring and separate development, staging and production environments.
+
+Deployment principle: Use a modular monolith for the first release rather than microservices. Authentication, permissions, staff management, pricing and audit logging can be separate backend modules while sharing one transactional database. This is simpler to deploy and maintain for one clinic, while preserving clear boundaries for later expansion.
+
+## 3. Database schema
+
+The following is the recommended Phase 1 logical schema. Use InnoDB, `utf8mb4`, foreign keys, UTC timestamps and consistent naming. The SQL below is a reference design; it needs to be converted into version-controlled migrations and validated against the selected database version before deployment.
+
+### A. Identity, roles and permissions
+
+### 1. `users`
+
+Stores login identities.
+
+| Column                     | Type / rule                                   |
+| -------------------------- | --------------------------------------------- |
+| `id`                       | BIGINT, primary key                           |
+| `employee_code`            | VARCHAR(40), unique                           |
+| `email`                    | VARCHAR(254), nullable, unique when present   |
+| `phone`                    | VARCHAR(20), nullable                         |
+| `password_hash`            | VARCHAR(255)                                  |
+| `status`                   | ENUM: invited, active, suspended, deactivated |
+| `must_change_password`     | BOOLEAN                                       |
+| `failed_login_count`       | INT                                           |
+| `locked_until`             | DATETIME, nullable                            |
+| `last_login_at`            | DATETIME, nullable                            |
+| `created_at`, `updated_at` | DATETIME                                      |
+| `deleted_at`               | DATETIME, nullable                            |
+
+### 2. `staff_profiles`
+
+Stores the staff member's employment profile independently of their login account.
+
+`id`, `user_id` (unique FK), `first_name`, `last_name`, `designation`, `department_id` (nullable FK), `professional_registration_number` (nullable), `joining_date`, `employment_status`, `created_at`, `updated_at`.
+
+### 3. `roles`
+
+`id`, `name` (unique), `display_name`, `description`, `is_system_role`, `is_active`, `created_at`, `updated_at`.
+
+### 4. `permissions`
+
+`id`, `permission_key` (unique), `module`, `description`.
+
+Examples: `users.create`, `users.update`, `pricing.publish`, `audit.read`.
+
+### 5. `user_roles`
+
+`user_id`, `role_id`, `assigned_by`, `assigned_at`. Use a composite primary key and foreign keys.
+
+### 6. `role_permissions`
+
+`role_id`, `permission_id`. Use a composite primary key and foreign keys.
+
+### 7. `auth_sessions`
+
+`id`, `user_id`, `session_token_hash`, `created_at`, `last_activity_at`, `expires_at`, `revoked_at`, `ip_address` (where justified), `user_agent` (where justified).
+
+Store only a hash of a high-entropy session token when using opaque server-managed sessions. Never store a raw session token.
+
+### B. Hospital and operational master data
+
+### 8. `departments`
+
+`id`, `code` (unique), `name`, `description`, `is_active`, timestamps.
+
+### 9. `service_categories`
+
+`id`, `code` (unique), `name`, `description`, `is_active`.
+
+Initial categories: consultation, laboratory, procedure, registration, radiology and other.
+
+### 10. `services`
+
+`id`, `service_code` (unique), `category_id` (FK), `name`, `description`, `unit_label`, `requires_order`, `is_active`, `created_by`, `updated_by`, timestamps.
+
+This is the common service catalogue. Future billing and laboratory modules should reference service IDs instead of hardcoding test names or fees.
+
+### 11. `service_prices`
+
+`id`, `service_id` (FK), `price_amount` DECIMAL(12,2), `currency_code` CHAR(3), `effective_from`, `effective_to` (nullable), `status`, `created_by`, `approved_by` (nullable), `change_reason`, `created_at`.
+
+Store prices as exact decimals, not floating-point numbers. Prevent overlapping active price periods for the same service and pricing context.
+
+### 12. `doctor_profiles`
+
+`id`, `staff_profile_id` (unique FK), `specialization`, `registration_number`, `consultation_duration_minutes`, `is_accepting_patients`, timestamps.
+
+Consultation fees should be represented by services and price records, with the doctor or consultation type associated with the relevant pricing context. This avoids embedding fees directly in the doctor record.
+
+### 13. `hospital_settings`
+
+`id`, `setting_key` (unique), `setting_value` (JSON), `updated_by`, `updated_at`.
+
+Use for non-secret configuration such as hospital name, display preferences and invoice defaults. Do not store passwords, API secrets or encryption keys here.
+
+### C. Security and audit tables
+
+### 14. `login_events`
+
+`id`, `user_id` (nullable FK), `identifier_submitted` (minimized or pseudonymized where appropriate), `event_type`, `occurred_at`, `ip_address` (where justified), `user_agent` (where justified), `failure_reason_code`.
+
+Record successful and failed login attempts, logout, lockout and security-related events. Apply a defined retention policy.
+
+### 15. `audit_logs`
+
+`id`, `actor_user_id` (nullable FK), `action`, `entity_type`, `entity_id`, `occurred_at`, `request_id`, `before_data` (JSON, where appropriate), `after_data` (JSON, where appropriate), `reason`, `outcome`.
+
+This table records administrative actions, such as creating accounts, changing roles, changing prices and resetting passwords. Exclude passwords, session tokens and other secrets from the payload.
+
+### 16. `password_reset_tokens`
+
+`id`, `user_id` (FK), `token_hash`, `expires_at`, `used_at`, `created_at`.
+
+Store only token hashes, enforce short expiry, and invalidate tokens after successful use.
+
+### Entity relationship overview
+
+\#chatgpt-mermaid-\_r_on\_{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;fill:rgb(237, 237, 237);}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#chatgpt-mermaid-\_r_on\_ .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_on\_ .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_on\_ .error-icon{fill:rgb(48, 48, 48);}#chatgpt-mermaid-\_r_on\_ .error-text{fill:rgb(237, 237, 237);stroke:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_on\_ .edge-thickness-normal{stroke-width:1px;}#chatgpt-mermaid-\_r_on\_ .edge-thickness-thick{stroke-width:3.5px;}#chatgpt-mermaid-\_r_on\_ .edge-pattern-solid{stroke-dasharray:0;}#chatgpt-mermaid-\_r_on\_ .edge-thickness-invisible{stroke-width:0;fill:none;}#chatgpt-mermaid-\_r_on\_ .edge-pattern-dashed{stroke-dasharray:3;}#chatgpt-mermaid-\_r_on\_ .edge-pattern-dotted{stroke-dasharray:2;}#chatgpt-mermaid-\_r_on\_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_on\_ .marker.cross{stroke:rgb(175, 175, 175);}#chatgpt-mermaid-\_r_on\_ svg{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;}#chatgpt-mermaid-\_r_on\_ p{margin:0;}#chatgpt-mermaid-\_r_on\_ .entityBox{fill:rgb(9, 23, 44);stroke:rgb(31, 78, 148);}#chatgpt-mermaid-\_r_on\_ .relationshipLabelBox{fill:rgb(48, 48, 48);opacity:0.7;background-color:rgb(48, 48, 48);}#chatgpt-mermaid-\_r_on\_ .relationshipLabelBox rect{opacity:0.5;}#chatgpt-mermaid-\_r_on\_ .labelBkg{background-color:rgba(48, 48, 48, 0.5);}#chatgpt-mermaid-\_r_on\_ .edgeLabel{background-color:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_on\_ .edgeLabel .label rect{fill:rgb(0, 0, 0);}#chatgpt-mermaid-\_r_on\_ .edgeLabel .label text{fill:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_on\_ .edgeLabel .label{fill:rgb(31, 78, 148);font-size:14px;}#chatgpt-mermaid-\_r_on\_ .label{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";color:rgb(237, 237, 237);}#chatgpt-mermaid-\_r_on\_ .edge-pattern-dashed{stroke-dasharray:8,8;}#chatgpt-mermaid-\_r_on\_ .node rect,#chatgpt-mermaid-\_r_on\_ .node circle,#chatgpt-mermaid-\_r_on\_ .node ellipse,#chatgpt-mermaid-\_r_on\_ .node polygon{fill:rgb(9, 23, 44);stroke:rgb(31, 78, 148);stroke-width:1px;}#chatgpt-mermaid-\_r_on\_ .relationshipLine{stroke:rgb(175, 175, 175);stroke-width:1px;fill:none;}#chatgpt-mermaid-\_r_on\_ .marker{fill:none!important;stroke:rgb(175, 175, 175)!important;stroke-width:1;}#chatgpt-mermaid-\_r_on\_ [data-look=neo].labelBkg{background-color:rgba(48, 48, 48, 0.5);}#chatgpt-mermaid-\_r_on\_ .node .neo-node{stroke:rgb(31, 78, 148);}#chatgpt-mermaid-\_r_on\_ [data-look="neo"].node rect,#chatgpt-mermaid-\_r_on\_ [data-look="neo"].cluster rect,#chatgpt-mermaid-\_r_on\_ [data-look="neo"].node polygon{stroke:url(#chatgpt-mermaid-\_r_on\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_on\_ [data-look="neo"].swimlane.cluster rect{filter:none;}#chatgpt-mermaid-\_r_on\_ [data-look="neo"].node path{stroke:url(#chatgpt-mermaid-\_r_on\_-gradient);stroke-width:1px;}#chatgpt-mermaid-\_r_on\_ [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_on\_ [data-look="neo"].node .neo-line path{stroke:rgb(31, 78, 148);filter:none;}#chatgpt-mermaid-\_r_on\_ [data-look="neo"].node circle{stroke:url(#chatgpt-mermaid-\_r_on\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_on\_ [data-look="neo"].node circle .state-start{fill:#000000;}#chatgpt-mermaid-\_r_on\_ [data-look="neo"].icon-shape .icon{fill:url(#chatgpt-mermaid-\_r_on\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_on\_ [data-look="neo"].icon-shape .icon-neo path{stroke:url(#chatgpt-mermaid-\_r_on\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_on\_ :root{--mermaid-font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";}USERSSTAFF_PROFILESUSER_ROLESROLESROLE_PERMISSIONSPERMISSIONSAUTH_SESSIONSLOGIN_EVENTSAUDIT_LOGSDEPARTMENTSDOCTOR_PROFILESSERVICE_CATEGORIESSERVICESSERVICE_PRICEShasassignedcontainsgrantsdefinesownsgeneratesperformsorganizesspecializesgroupspricedchanges
+
+### Database rules that must not be compromised
+
+- Add database indexes for login identifiers, active status, foreign keys, service codes, price lookup and timestamp-based reporting.
+- Use unique constraints for employee codes, role names, permission keys and service codes.
+- Use transactions for operations that change related records, such as role assignment and price publication.
+- Do not hard-delete users or master records referenced by historical activity. Use deactivation and appropriate retention policies.
+- Enforce price effective dates and concurrent updates in the backend and database.
+- Store a consistent audit timestamp and actor identity for sensitive changes.
+- Use migrations for all schema changes. Never modify production tables manually without a reviewed migration.
+- Keep real patient data out of development fixtures and test environments unless properly de-identified.
+
+## 4. API endpoint specification
+
+Base path: `/api/v1`
+
+All protected endpoints require authentication and explicit server-side authorization. Use JSON requests and responses, consistent validation errors, request IDs and documented pagination.
+
+### A. Authentication
+
+| Method   | Endpoint                | Purpose                                        |
+| -------- | ----------------------- | ---------------------------------------------- |
+| `POST`   | `/auth/login`           | Authenticate a user and create a session       |
+| `POST`   | `/auth/logout`          | Revoke the current session                     |
+| `GET`    | `/auth/me`              | Return current identity, roles and permissions |
+| `POST`   | `/auth/forgot-password` | Request a password-reset workflow              |
+| `POST`   | `/auth/reset-password`  | Redeem a valid reset token                     |
+| `POST`   | `/auth/change-password` | Change password for the authenticated user     |
+| `GET`    | `/auth/sessions`        | View authorized session information            |
+| `DELETE` | `/auth/sessions/{id}`   | Revoke a selected session                      |
+
+Use generic login and password-reset responses so that an attacker cannot discover valid accounts from error messages.
+
+### B. Users and staff
+
+| Method  | Endpoint                     | Purpose                                    |
+| ------- | ---------------------------- | ------------------------------------------ |
+| `GET`   | `/users`                     | Search and paginate users                  |
+| `POST`  | `/users`                     | Create a user and associated staff profile |
+| `GET`   | `/users/{id}`                | Retrieve a user profile                    |
+| `PATCH` | `/users/{id}`                | Update permitted profile fields            |
+| `POST`  | `/users/{id}/activate`       | Activate an account                        |
+| `POST`  | `/users/{id}/suspend`        | Suspend an account                         |
+| `POST`  | `/users/{id}/deactivate`     | Deactivate an account                      |
+| `POST`  | `/users/{id}/password-reset` | Initiate an administrator-authorized reset |
+| `PUT`   | `/users/{id}/roles`          | Replace assigned roles                     |
+| `GET`   | `/staff`                     | Search staff profiles                      |
+| `GET`   | `/staff/{id}`                | Retrieve a staff profile                   |
+| `PATCH` | `/staff/{id}`                | Update employment details                  |
+| `GET`   | `/staff/{id}/activity`       | Retrieve permitted account activity        |
+
+For account creation, a user should receive a secure invitation or password-setup link. Do not send a permanent password in email or expose it in API responses.
+
+### C. Roles and permissions
+
+| Method  | Endpoint                  | Purpose                         |
+| ------- | ------------------------- | ------------------------------- |
+| `GET`   | `/roles`                  | List roles                      |
+| `POST`  | `/roles`                  | Create a custom role            |
+| `PATCH` | `/roles/{id}`             | Edit role metadata              |
+| `PUT`   | `/roles/{id}/permissions` | Set the role's permission set   |
+| `GET`   | `/permissions`            | Return the permission catalogue |
+| `GET`   | `/users/{id}/permissions` | Inspect effective permissions   |
+| `GET`   | `/users/{id}/roles`       | Inspect assigned roles          |
+
+Prevent the removal of the last usable Super Admin account or permissions required for recovery. High-privilege role changes should require re-authentication and generate audit events.
+
+### D. Departments, services and prices
+
+| Method         | Endpoint                    | Purpose                            |
+| -------------- | --------------------------- | ---------------------------------- |
+| `GET` / `POST` | `/departments`              | List or create departments         |
+| `PATCH`        | `/departments/{id}`         | Edit a department                  |
+| `GET` / `POST` | `/service-categories`       | List or create service categories  |
+| `GET` / `POST` | `/services`                 | Search or create billable services |
+| `GET`          | `/services/{id}`            | Retrieve service details           |
+| `PATCH`        | `/services/{id}`            | Update service metadata            |
+| `POST`         | `/services/{id}/deactivate` | Deactivate a service               |
+| `GET`          | `/services/{id}/prices`     | Retrieve price history             |
+| `POST`         | `/services/{id}/prices`     | Create a price version             |
+| `POST`         | `/prices/{id}/publish`      | Publish an approved price          |
+| `GET`          | `/doctors`                  | Search doctor profiles             |
+| `POST`         | `/doctors`                  | Create a doctor profile            |
+| `PATCH`        | `/doctors/{id}`             | Update doctor details              |
+
+Price publication workflow: A new price should be validated, authorized, checked for effective-date conflicts and recorded in the audit trail before it becomes active. If the clinic requires approvals, the creator and approver should be different users.
+
+### E. Dashboard, login history and audit reports
+
+| Method  | Endpoint                         | Purpose                             |
+| ------- | -------------------------------- | ----------------------------------- |
+| `GET`   | `/admin/dashboard`               | Load summary metrics                |
+| `GET`   | `/admin/login-events`            | Search login and logout events      |
+| `GET`   | `/admin/audit-logs`              | Search administrative audit records |
+| `GET`   | `/admin/reports/users`           | User and account status summary     |
+| `GET`   | `/admin/reports/services`        | Service catalogue summary           |
+| `GET`   | `/admin/reports/pricing-changes` | Price change report                 |
+| `GET`   | `/admin/settings`                | Read permitted settings             |
+| `PATCH` | `/admin/settings`                | Update permitted settings           |
+
+For future billing integration, add invoice and payment endpoints in the billing phase rather than exposing unfinished endpoints in the initial production release.
+
+### Standard API response example
+
+Successful user creation:
+
+```
+{
+  "data": {
+    "id": 1042,
+    "employee_code": "EMP-1042",
+    "status": "invited",
+    "roles": ["doctor"],
+    "must_change_password": true
+  },
+  "request_id": "server-generated-request-id"
+}
+```
+
+Validation error:
+
+```
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Please correct the submitted fields.",
+    "fields": {
+      "employee_code": "This employee code already exists."
+    }
+  },
+  "request_id": "server-generated-request-id"
+}
+```
+
+The request IDs above illustrate the response format. Production values must be generated by the server. Never expose stack traces, SQL errors, secret configuration or password hashes to clients.
+
+## 5. Admin screen layout and navigation
+
+The Admin interface should be desktop-first but responsive for tablets. Use a persistent left sidebar, a top navigation bar and a central content area.
+
+### NexeraWe EMR
+
+Hospital Administration
+
+## Dashboard
+
+Admin
+
+Active users
+
+# —
+
+Live API data
+
+Staff accounts
+
+# —
+
+All departments
+
+Services
+
+# —
+
+Active catalogue
+
+Pricing changes
+
+# —
+
+Selected period
+
+### Recent account activity
+
+Login history
+
+Successful and failed authentication events
+
+Recent changes
+
+User, role, service and pricing updates
+
+Illustrative wireframe — metrics require a connected backend and are not live data.
+
+### Sidebar menu
+
+Dashboard
+
+User Management
+
+Staff Directory
+
+Roles & Permissions
+
+Departments
+
+Doctors
+
+Service Catalogue
+
+Pricing Management
+
+Login History
+
+Audit Logs
+
+Reports
+
+System Settings
+
+### Required screens
+
+| Screen              | Main components                                                     |
+| ------------------- | ------------------------------------------------------------------- |
+| Login               | Identifier, password, validation, lockout handling, password reset  |
+| Dashboard           | Metric cards, date filters, recent events, system alerts            |
+| Users               | Search, filters, pagination, create-user form, account status       |
+| User details        | Staff profile, roles, account state, activity history               |
+| Roles & permissions | Role editor, grouped permission matrix, protected system roles      |
+| Departments         | Department list, create/edit form, activation state                 |
+| Doctors             | Staff association, specialization, registration details             |
+| Service catalogue   | Category filters, service codes, add/edit/deactivate                |
+| Pricing             | Current price, scheduled price, effective dates, price history      |
+| Login history       | Date range, user, event type and outcome filters                    |
+| Audit logs          | Actor, action, entity, date range and outcome filters               |
+| Settings            | Hospital identity, timezone, currency and safe operational defaults |
+
+Forms should support inline validation, clear save/cancel actions, confirmation for sensitive changes and visible success/error feedback. Use server pagination for large tables and enforce permissions before returning data.
+
+## 6. Permission matrix
+
+Use role-based access control (RBAC) with granular permissions. The following is the initial recommended policy, not a substitute for a final clinical and operational access review.
+
+Legend: F = full permitted management, R = read, W = permitted create/update, — = no access by default, C = limited to assigned or operationally necessary records.
+
+| Capability                | Super Admin | Hospital Admin | Doctor | Nurse | Front Desk | Pharmacy | Lab | Billing |
+| ------------------------- | ----------- | -------------- | ------ | ----- | ---------- | -------- | --- | ------- |
+| Dashboard                 | F           | F              | C      | C     | C          | C        | C   | C       |
+| Manage user accounts      | F           | F\*            | —      | —     | —          | —        | —   | —       |
+| Assign roles/permissions  | F           | Limited\*      | —      | —     | —          | —        | —   | —       |
+| View staff directory      | F           | F              | C      | C     | C          | C        | C   | C       |
+| Manage departments        | F           | F              | —      | —     | —          | —        | —   | —       |
+| Manage doctor profiles    | F           | F              | C      | —     | —          | —        | —   | —       |
+| Manage service catalogue  | F           | F              | R      | R     | R          | C        | C   | R       |
+| View price lists          | F           | F              | R      | R     | R          | C        | C   | R       |
+| Change/publish prices     | F           | F\*            | —      | —     | —          | —        | —   | —       |
+| View login history        | F           | F\*            | —      | —     | —          | —        | —   | —       |
+| View audit logs           | F           | F\*            | —      | —     | —          | —        | —   | —       |
+| Configure system settings | F           | F\*            | —      | —     | —          | —        | —   | —       |
+
+`*` Subject to explicit privilege grants and safeguards.
+
+### Additional authorization rules
+
+1. Default deny: A user receives no permission unless it is explicitly granted by their assigned roles.
+2. No privilege escalation: A Hospital Admin must not grant themselves Super Admin access or grant permissions beyond their delegated authority.
+3. Self-protection: Prevent accidental suspension or deactivation of the final recovery-capable administrator.
+4. Sensitive changes: Require stronger authentication for role changes, permission changes and critical account actions.
+5. Separation of duties: Where practical, require a separate approver for privileged actions such as price publication or financial adjustments.
+6. Record scope: Later clinical modules must enforce patient assignment, department scope and purpose-based access where applicable.
+7. Auditable overrides: Any approved exceptional access must have a documented reason, appropriate authorization and an audit record.
+
+The frontend should use permissions to decide which navigation items and buttons to show. The backend remains the authoritative enforcement layer.
+
+## 7. Step-by-step implementation plan
+
+Build and verify one vertical slice at a time. Do not proceed to the next stage until the previous stage's acceptance tests pass.
+
+## 01
+
+Repository and environments
+
+Establish the frontend and backend repositories, code formatting, environment configuration, secret handling, database connection, CI checks and development/staging/production separation.
+
+Deliverable: reproducible development environment and deployment pipeline.
+
+## 02
+
+Database migrations
+
+Implement the core tables, foreign keys, indexes, unique constraints, seed permissions and a controlled process for schema upgrades and rollbacks.
+
+Deliverable: versioned database schema and tested migrations.
+
+## 03
+
+Authentication and session security
+
+Implement login, logout, password hashing, reset-token workflow, session expiry, session revocation, login throttling and authentication event logging.
+
+Deliverable: secure authentication API and login UI.
+
+## 04
+
+RBAC and protected routes
+
+Implement the permission catalogue, role assignment, effective permission evaluation, backend middleware and protected frontend navigation.
+
+Deliverable: verified permission enforcement for all protected endpoints.
+
+## 05
+
+User and staff administration
+
+Build the staff directory, search/filter/pagination, create-user flow, staff profiles, role assignment, account activation/deactivation and password reset.
+
+Deliverable: complete user lifecycle management.
+
+## 06
+
+Departments, doctors and service catalogue
+
+Implement configurable departments, doctor profiles, service categories, service creation and deactivation.
+
+Deliverable: master data management without code changes.
+
+## 07
+
+Pricing engine
+
+Add price versions, effective dates, publication workflow, concurrency protection, price history and audit events.
+
+Deliverable: safe price changes that preserve historical records.
+
+## 08
+
+Admin dashboard and reports
+
+Connect live aggregate endpoints, recent login events, price-change summaries, account status and service catalogue metrics.
+
+Deliverable: data-driven dashboard with filters and access controls.
+
+## 09
+
+Security, integration and user acceptance testing
+
+Run API tests, authorization tests, dependency checks, backup-restore exercises, concurrency tests, usability tests and an independent security review.
+
+Deliverable: documented test evidence and release approval.
+
+## 10
+
+Production release
+
+Deploy the approved build, initialize the first administrator securely, verify TLS and backups, configure monitoring and logging, and establish incident-response and recovery procedures.
+
+Deliverable: controlled production launch with rollback and recovery plans.
+
+### Suggested team ownership
+
+Given the need to keep the initial team efficient, assign clear ownership:
+
+- Backend owner: Schema, migrations, authentication, permissions, pricing and API contracts.
+- Frontend owner: Admin layout, reusable components, forms, data tables and API integration.
+- Quality and release owner: Test plans, test automation, deployment checks, security verification and documentation.
+
+Team members can share responsibilities, but each deliverable should have one accountable owner.
+
+## 8. Production-readiness checklist
+
+Because this EMR will handle real patient data, a working demo is not sufficient for production release.
+
+## Release gate
+
+0/16 checked
+
+Security
+
+HTTPS enforced; secure session cookies and CSRF protections configured where applicable
+
+Password hashing, reset tokens, session expiry and revocation tested
+
+Authorization tests cover every privileged endpoint
+
+Secrets excluded from source control, logs and API responses
+
+Data integrity
+
+Migrations and foreign-key constraints tested
+
+Price history and audit events verified
+
+Concurrent updates and duplicate submissions handled safely
+
+Backups restored successfully in a separate environment
+
+Operations
+
+Monitoring, alerts and error logging configured
+
+Incident-response and disaster-recovery procedures documented
+
+Production deployment and rollback tested
+
+Authorized staff trained; acceptance testing signed off
+
+Healthcare readiness
+
+Applicable Indian privacy and healthcare obligations assessed
+
+Patient-data access, retention, consent and breach processes defined
+
+Clinical workflows reviewed by qualified healthcare personnel
+
+Independent security review completed; critical and high findings resolved
+
+Copy checklist
+
+A checked list is a project-tracking aid, not independent proof of compliance or security. The release decision must be supported by test results, configuration evidence and review.
+
+## 9. What we should build first
+
+The first coding milestone should be the Admin Foundation vertical slice:
+
+1. Set up the React frontend, PHP API and MySQL database.
+2. Create the database migrations and seed the initial permission catalogue.
+3. Implement secure Super Admin login and session handling.
+4. Build the Admin layout and dashboard shell.
+5. Implement user creation, role assignment and account deactivation.
+6. Verify that unauthorized users cannot access protected API endpoints.
+7. Add audit logging and automated tests before expanding into pricing management.
+
+After this milestone passes, proceed to the service catalogue and versioned pricing engine.
+
+Recommended development rule: Every feature should include its database migration, API validation, permission enforcement, audit requirements, frontend implementation and automated tests before it is considered complete.
+
+This gives NexeraWe a maintainable foundation for adding patient registration, consultations, laboratory, pharmacy and integrated billing in later phases without redesigning the identity and permissions architecture.

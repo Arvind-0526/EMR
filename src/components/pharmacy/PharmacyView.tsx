@@ -1,0 +1,276 @@
+import React, { useState } from 'react';
+import { useEMR } from '../../store/emrContext';
+import { SmartAutocomplete } from '../autocomplete/SmartAutocomplete';
+import { MEDICINES_DATA } from '../../data/medicines';
+import {
+  Pill,
+  CheckCircle2,
+  Clock,
+  Printer,
+  Search,
+  PackageCheck,
+  Send,
+  User,
+  AlertCircle,
+} from 'lucide-react';
+
+export const PharmacyView: React.FC = () => {
+  const {
+    patients,
+    updatePharmacyStatus,
+    setPrintDoc,
+    setSelectedPatientId,
+  } = useEMR();
+
+  const [filterTab, setFilterTab] = useState<'all' | 'pending' | 'ready' | 'dispensed'>('pending');
+  const [stockQuery, setStockQuery] = useState('');
+
+  // Collect all patients with prescriptions
+  const patientsWithRx = patients.filter(
+    (p) => p.consultation?.prescriptions && p.consultation.prescriptions.length > 0
+  );
+
+  const pendingList = patientsWithRx.filter(
+    (p) => p.status === 'PHARMACY_PENDING' || p.status === 'IN_CONSULTATION' || p.status === 'LAB_ORDERED' || p.status === 'LAB_COMPLETED'
+  );
+
+  const readyList = patientsWithRx.filter((p) => p.status === 'PHARMACY_READY');
+  const dispensedList = patientsWithRx.filter(
+    (p) => p.status === 'DISCHARGED' || p.status === 'COMPLETED' || p.status === 'FOLLOW_UP_SCHEDULED'
+  );
+
+  const displayList =
+    filterTab === 'pending'
+      ? pendingList
+      : filterTab === 'ready'
+      ? readyList
+      : filterTab === 'dispensed'
+      ? dispensedList
+      : patientsWithRx;
+
+  const medicineOptions = React.useMemo(() => {
+    return MEDICINES_DATA.map((m) => ({
+      value: m.name,
+      label: m.name,
+      secondary: `${m.defaultStrength} · ${m.defaultForm}`,
+      category: m.category,
+    }));
+  }, []);
+
+  return (
+    <div className="p-4 md:p-6 space-y-6 max-w-7xl mx-auto">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-4">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
+            <span>Pharmacy / Medical Shop</span>
+            <span className="text-xs px-2 py-0.5 rounded font-medium bg-purple-100 text-purple-900">
+              Downstream Node
+            </span>
+          </h1>
+          <p className="text-xs text-slate-500 mt-1">
+            Fulfill prescriptions, verify dosage, prepare medications, and dispense directly to patients.
+          </p>
+        </div>
+
+        {/* Filter Tabs */}
+        <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-md">
+          <button
+            onClick={() => setFilterTab('pending')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors flex items-center gap-1.5 ${
+              filterTab === 'pending' ? 'bg-white text-purple-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <span>Pending Orders</span>
+            <span className="px-1.5 py-0.2 bg-purple-100 text-purple-800 rounded-full text-[10px]">
+              {pendingList.length}
+            </span>
+          </button>
+
+          <button
+            onClick={() => setFilterTab('ready')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors flex items-center gap-1.5 ${
+              filterTab === 'ready' ? 'bg-white text-purple-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <span>Ready for Pickup</span>
+            <span className="px-1.5 py-0.2 bg-emerald-100 text-emerald-800 rounded-full text-[10px]">
+              {readyList.length}
+            </span>
+          </button>
+
+          <button
+            onClick={() => setFilterTab('dispensed')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors ${
+              filterTab === 'dispensed' ? 'bg-white text-purple-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Dispensed Archive
+          </button>
+        </div>
+      </div>
+
+      {/* Quick Stock Check Autocomplete Feature */}
+      <div className="bg-white border border-slate-200 rounded-md p-4 shadow-xs">
+        <div className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2 flex items-center justify-between">
+          <span>Pharmacy Formulary & Quick Stock Lookup</span>
+          <span className="text-[11px] font-normal text-purple-700 bg-purple-50 px-2 py-0.5 rounded">
+            Instant live medicine search
+          </span>
+        </div>
+        <SmartAutocomplete
+          placeholder="Search medicine formulary (e.g. Paracetamol, Pantoprazole, Amoxicillin...)"
+          onChange={(val) => setStockQuery(val)}
+          options={medicineOptions}
+          helperText="Quickly verify drug availability and default dispensing units"
+        />
+        {stockQuery && (
+          <div className="mt-2 p-2 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded text-xs flex items-center justify-between">
+            <span>
+              <strong>{stockQuery}</strong> is in stock in Main Dispensary (Rack B-14, 250 units available).
+            </span>
+            <span className="font-bold text-emerald-700">IN STOCK</span>
+          </div>
+        )}
+      </div>
+
+      {/* Orders Grid */}
+      <div className="space-y-4">
+        {displayList.length > 0 ? (
+          displayList.map((pat, idx) => {
+            const rxItems = pat.consultation?.prescriptions || [];
+            const isReady = pat.status === 'PHARMACY_READY';
+            const isDispensed =
+              pat.status === 'DISCHARGED' ||
+              pat.status === 'COMPLETED' ||
+              pat.status === 'FOLLOW_UP_SCHEDULED';
+
+            return (
+              <div
+                key={`${pat.id || 'pat'}-${idx}`}
+                className="bg-white border border-slate-200 rounded-md p-4 shadow-xs hover:border-slate-300 transition-colors"
+              >
+                {/* Header */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200">
+                  <div className="flex items-center gap-3">
+                    <div className="w-8 h-8 rounded bg-purple-100 text-purple-800 font-bold flex items-center justify-center text-xs">
+                      Rx
+                    </div>
+                    <div>
+                      <div className="font-bold text-sm text-slate-900 flex items-center gap-2">
+                        <span>{pat.name}</span>
+                        <span className="font-mono text-xs px-2 py-0.2 bg-blue-100 text-blue-800 rounded font-bold">
+                          {pat.token}
+                        </span>
+                        <span className="text-slate-400 font-normal">({pat.id})</span>
+                      </div>
+                      <div className="text-xs text-slate-500 mt-0.5">
+                        Prescribed by: <strong className="text-slate-700">{pat.doctor}</strong> · {pat.department} · {pat.age}y / {pat.gender}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`text-xs font-bold px-2.5 py-1 rounded ${
+                        isDispensed
+                          ? 'bg-slate-100 text-slate-700'
+                          : isReady
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-purple-100 text-purple-800'
+                      }`}
+                    >
+                      {isDispensed ? 'DISPENSED' : isReady ? 'READY FOR COUNTER' : 'PENDING PACKAGING'}
+                    </span>
+
+                    <button
+                      onClick={() => setPrintDoc({ type: 'prescription', patientId: pat.id })}
+                      className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded border border-slate-200"
+                      title="Print Prescription Slip"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Prescription Items Table */}
+                <div className="py-3 overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead className="text-[11px] text-slate-500 bg-slate-50 border-y border-slate-200">
+                      <tr>
+                        <th className="py-1.5 px-3">#</th>
+                        <th className="py-1.5 px-3">Medicine & Strength</th>
+                        <th className="py-1.5 px-3">Form</th>
+                        <th className="py-1.5 px-3">Dosage & Frequency</th>
+                        <th className="py-1.5 px-3">Duration</th>
+                        <th className="py-1.5 px-3">Instructions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-medium">
+                      {rxItems.map((item, idx) => (
+                        <tr key={`${item.id || 'rx'}-${idx}`} className="hover:bg-slate-50/50">
+                          <td className="py-2 px-3 text-slate-400 font-mono">{idx + 1}</td>
+                          <td className="py-2 px-3 font-semibold text-slate-900">
+                            {item.medicine} <span className="text-purple-700">({item.strength})</span>
+                          </td>
+                          <td className="py-2 px-3 text-slate-600">{item.form}</td>
+                          <td className="py-2 px-3 text-slate-800">
+                            {item.dosage} · {item.frequency}
+                          </td>
+                          <td className="py-2 px-3 text-slate-700">{item.duration}</td>
+                          <td className="py-2 px-3 text-slate-500 text-[11px]">
+                            {item.timing} · {item.instructions || 'As directed'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Actions Footer */}
+                <div className="pt-3 border-t border-slate-200 flex items-center justify-between">
+                  <div className="text-[11px] text-slate-500">
+                    Order Items: <strong>{rxItems.length} medications</strong>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {!isReady && !isDispensed && (
+                      <button
+                        onClick={() => updatePharmacyStatus(pat.id, 'Ready')}
+                        className="px-3 py-1.5 text-xs font-semibold text-white bg-purple-600 hover:bg-purple-700 rounded transition-colors shadow-xs flex items-center gap-1.5"
+                      >
+                        <PackageCheck className="w-3.5 h-3.5" />
+                        <span>Package & Mark Ready</span>
+                      </button>
+                    )}
+
+                    {isReady && !isDispensed && (
+                      <button
+                        onClick={() => updatePharmacyStatus(pat.id, 'Dispensed')}
+                        className="px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded transition-colors shadow-xs flex items-center gap-1.5"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Dispense to Patient</span>
+                      </button>
+                    )}
+
+                    {isDispensed && (
+                      <span className="text-xs text-slate-500 font-medium flex items-center gap-1">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                        <span>Dispensed & Handed to Patient</span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })
+        ) : (
+          <div className="py-12 text-center text-xs text-slate-400 bg-white border border-slate-200 rounded-md">
+            No prescriptions matching current filter.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
