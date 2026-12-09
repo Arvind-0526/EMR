@@ -240,6 +240,12 @@ export const Sidebar: React.FC = () => {
             badge: null,
           },
           {
+            path: '/admin/pharmacy-stock',
+            label: 'Pharmacy Stock Import',
+            icon: Pill,
+            badge: null,
+          },
+          {
             path: '/admin/login-events',
             label: 'Login History',
             icon: Lock,

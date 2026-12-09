@@ -111,12 +111,20 @@ function getFormattedPatient($pdo, $patientId) {
             return [
                 'id' => $rx['id'],
                 'medicine' => $rx['medicine'],
+                'medicineCode' => $rx['medicine_code'] ?? null,
+                'genericName' => $rx['generic_name'] ?? null,
+                'batchNumber' => $rx['batch_number'] ?? null,
+                'expiryDate' => $rx['expiry_date'] ?? null,
+                'unitType' => $rx['unit_type'] ?? null,
                 'strength' => $rx['strength'],
                 'form' => $rx['form'],
                 'dosage' => $rx['dosage'],
                 'frequency' => $rx['frequency'],
                 'duration' => $rx['duration'],
                 'quantity' => $rx['quantity'] ?? '',
+                'prescribedQtyNum' => isset($rx['prescribed_qty_num']) ? (float)$rx['prescribed_qty_num'] : null,
+                'buyingCost' => isset($rx['buying_cost']) ? (float)$rx['buying_cost'] : null,
+                'retailUnitPrice' => isset($rx['retail_unit_price']) ? (float)$rx['retail_unit_price'] : null,
                 'quantityManualOverride' => !empty($rx['quantity_manual_override']),
                 'timing' => $rx['timing'],
                 'route' => $rx['route'],
@@ -231,6 +239,7 @@ function getFormattedPatient($pdo, $patientId) {
             'followUp' => $followUp,
             'referral' => $referral,
             'discharge' => $discharge,
+            'pharmacyNote' => !empty($c['pharmacy_note_json']) ? (json_decode($c['pharmacy_note_json'], true) ?: null) : null,
             'consultedAt' => $c['consulted_at'],
             'consultedBy' => $c['doctor_name']
         ];

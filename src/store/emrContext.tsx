@@ -13,6 +13,9 @@ import {
   ReferralDetails,
   DischargeDetails,
   DoctorPrescriptionFavorite,
+  PharmacyInventoryItem,
+  InventoryImportLog,
+  PharmacyMedicineNote,
   PatientStatus,
   AppointmentRecord,
   AppointmentStatus,
@@ -59,8 +62,8 @@ interface EMRContextType {
   setFocusedAppointmentId: (id: string | null) => void;
   dismissAppointmentAlert: (appointmentOrPatientId: string) => void;
   auditLogs: AuditLog[];
-  printDoc: { type: 'prescription' | 'labReport' | 'dischargeSummary' | 'tokenSlip'; patientId: string } | null;
-  setPrintDoc: (doc: { type: 'prescription' | 'labReport' | 'dischargeSummary' | 'tokenSlip'; patientId: string } | null) => void;
+  printDoc: { type: 'prescription' | 'labReport' | 'dischargeSummary' | 'tokenSlip' | 'pharmacyNote'; patientId: string } | null;
+  setPrintDoc: (doc: { type: 'prescription' | 'labReport' | 'dischargeSummary' | 'tokenSlip' | 'pharmacyNote'; patientId: string } | null) => void;
   backendStatus: 'connected' | 'offline' | 'checking';
   checkBackendStatus: () => Promise<void>;
 
@@ -110,9 +113,21 @@ interface EMRContextType {
       followUp?: FollowUpDetails | null;
       referral?: ReferralDetails | null;
       discharge?: DischargeDetails | null;
+      pharmacyNote?: PharmacyMedicineNote | null;
     },
     nextRoute?: 'DISCHARGE' | 'PHARMACY' | 'LAB' | 'FOLLOW_UP' | 'REFERRAL' | 'NONE'
   ) => void;
+  pharmacyInventory: PharmacyInventoryItem[];
+  inventoryImportLogs: InventoryImportLog[];
+  syncPharmacyInventoryCsv: (params: {
+    filename: string;
+    uploadedBy: string;
+    snapshotDate: string;
+    totalRecords: number;
+    validRecords: number;
+    warningRecords: number;
+    rows: Omit<PharmacyInventoryItem, 'id' | 'hospitalId' | 'updatedAt'>[];
+  }) => Promise<{ success: boolean; syncedCount: number; logId?: string }>;
   doctorRxFavorites: DoctorPrescriptionFavorite[];
   loadDoctorRxFavorites: (doctorId: string) => DoctorPrescriptionFavorite[];
   saveDoctorRxFavorite: (
@@ -166,6 +181,8 @@ const STORAGE_KEY_NOTIFS = 'pulse_emr_clean_notifs_v5';
 const STORAGE_KEY_NOTIFIED_APPTS = 'pulse_emr_notified_appointments_v1';
 const STORAGE_KEY_DISMISSED_APPTS = 'pulse_emr_dismissed_appointments_v1';
 const STORAGE_KEY_DOCTOR_RX_FAVORITES = 'pulse_emr_doctor_rx_favorites_v1';
+const STORAGE_KEY_PHARMACY_INVENTORY = 'pulse_emr_pharmacy_inventory_v1';
+const STORAGE_KEY_INVENTORY_IMPORT_LOGS = 'pulse_emr_inventory_import_logs_v1';
 const BROADCAST_CHANNEL_NAME = 'pulse-emr-appointments-sync';
 
 const readHospitalTimezoneFromStorage = (hospitalId: string): string => {
@@ -275,7 +292,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [selectedPatientId, setSelectedPatientId] = useState<string | null>(null);
   const [focusedAppointmentId, setFocusedAppointmentId] = useState<string | null>(null);
   const [globalSearch, setGlobalSearch] = useState<string>('');
-  const [printDoc, setPrintDoc] = useState<{ type: 'prescription' | 'labReport' | 'dischargeSummary' | 'tokenSlip'; patientId: string } | null>(null);
+  const [printDoc, setPrintDoc] = useState<{ type: 'prescription' | 'labReport' | 'dischargeSummary' | 'tokenSlip' | 'pharmacyNote'; patientId: string } | null>(null);
   const [hospitalTimezone, setHospitalTimezone] = useState<string>(() =>
     readHospitalTimezoneFromStorage(currentHospitalId)
   );
@@ -292,6 +309,178 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     return [];
   });
+
+  const [allPharmacyInventory, setAllPharmacyInventory] = useState<PharmacyInventoryItem[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_PHARMACY_INVENTORY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return deduplicateById(parsed);
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return [];
+  });
+
+  const [allInventoryImportLogs, setAllInventoryImportLogs] = useState<InventoryImportLog[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_INVENTORY_IMPORT_LOGS);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return deduplicateById(parsed);
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return [];
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_PHARMACY_INVENTORY, JSON.stringify(allPharmacyInventory));
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [allPharmacyInventory]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEY_INVENTORY_IMPORT_LOGS,
+        JSON.stringify(allInventoryImportLogs)
+      );
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [allInventoryImportLogs]);
+
+  useEffect(() => {
+    api
+      .apiGetPharmacyInventory(currentHospitalId)
+      .then((res) => {
+        if (res.success && Array.isArray(res.inventory)) {
+          setAllPharmacyInventory((prev) => {
+            const otherHosp = prev.filter((item) => !belongsToHospital(item.hospitalId));
+            return deduplicateById([
+              ...otherHosp,
+              ...res.inventory.map((it: any) => ({ ...it, hospitalId: it.hospitalId || currentHospitalId })),
+            ]);
+          });
+        }
+        if (res.success && Array.isArray(res.logs)) {
+          setAllInventoryImportLogs((prev) => {
+            const otherHosp = prev.filter((log) => !belongsToHospital(log.hospitalId));
+            return deduplicateById([
+              ...otherHosp,
+              ...res.logs.map((l: any) => ({ ...l, hospitalId: l.hospitalId || currentHospitalId })),
+            ]);
+          });
+        }
+      })
+      .catch(() => {});
+  }, [currentHospitalId]);
+
+  const scopedPharmacyInventory = allPharmacyInventory.filter((item) =>
+    belongsToHospital(item.hospitalId)
+  );
+  const scopedInventoryImportLogs = allInventoryImportLogs.filter((log) =>
+    belongsToHospital(log.hospitalId)
+  );
+
+  const syncPharmacyInventoryCsv = async (params: {
+    filename: string;
+    uploadedBy: string;
+    snapshotDate: string;
+    totalRecords: number;
+    validRecords: number;
+    warningRecords: number;
+    rows: Omit<PharmacyInventoryItem, 'id' | 'hospitalId' | 'updatedAt'>[];
+  }): Promise<{ success: boolean; syncedCount: number; logId?: string }> => {
+    const nowIso = new Date().toISOString();
+    const localLogId = `INVLOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+
+    setAllPharmacyInventory((prev) => {
+      const next = [...prev];
+      const indexByKey = new Map<string, number>();
+      next.forEach((item, idx) => {
+        if (!belongsToHospital(item.hospitalId)) return;
+        const k = `${item.medicineCode.trim().toUpperCase()}||${item.batchNumber.trim().toUpperCase()}`;
+        indexByKey.set(k, idx);
+      });
+
+      params.rows.forEach((row) => {
+        const key = `${row.medicineCode.trim().toUpperCase()}||${row.batchNumber.trim().toUpperCase()}`;
+        const existingIdx = indexByKey.get(key);
+        const record: PharmacyInventoryItem = {
+          ...row,
+          id:
+            existingIdx !== undefined
+              ? next[existingIdx].id
+              : `INV-${currentHospitalId}-${row.medicineCode}-${row.batchNumber}`,
+          hospitalId: currentHospitalId,
+          updatedAt: nowIso,
+        };
+        if (existingIdx !== undefined) {
+          next[existingIdx] = record;
+        } else {
+          indexByKey.set(key, next.length);
+          next.push(record);
+        }
+      });
+
+      return next;
+    });
+
+    const newLog: InventoryImportLog = {
+      id: localLogId,
+      hospitalId: currentHospitalId,
+      uploadedBy: params.uploadedBy,
+      uploadedAt: nowIso,
+      filename: params.filename,
+      snapshotDate: params.snapshotDate,
+      totalRecords: params.totalRecords,
+      validRecords: params.validRecords,
+      warningRecords: params.warningRecords,
+    };
+    setAllInventoryImportLogs((prev) => [newLog, ...prev]);
+
+    addAuditLog(
+      'Pharmacy Stock Import',
+      `Synced ${params.validRecords} stock batch(es) from ${params.filename} (snapshot ${params.snapshotDate}).`
+    );
+
+    const apiRes = await api
+      .apiSyncPharmacyInventory({
+        hospitalId: currentHospitalId,
+        ...params,
+      })
+      .catch(() => ({ success: false }));
+
+    if (apiRes && apiRes.success) {
+      const payloadData = apiRes as { inventory?: PharmacyInventoryItem[]; logs?: InventoryImportLog[] };
+      if (Array.isArray(payloadData.inventory)) {
+        const syncedInv = payloadData.inventory;
+        setAllPharmacyInventory((prev) => {
+          const otherHosp = prev.filter((item) => !belongsToHospital(item.hospitalId));
+          return deduplicateById([...otherHosp, ...syncedInv]);
+        });
+      }
+      if (Array.isArray(payloadData.logs)) {
+        const syncedLogs = payloadData.logs;
+        setAllInventoryImportLogs((prev) => {
+          const otherHosp = prev.filter((log) => !belongsToHospital(log.hospitalId));
+          return deduplicateById([...otherHosp, ...syncedLogs]);
+        });
+      }
+    }
+
+    return {
+      success: true,
+      syncedCount: params.rows.length,
+      logId: (apiRes as any)?.logId || localLogId,
+    };
+  };
 
   useEffect(() => {
     try {
@@ -1609,6 +1798,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       followUp?: FollowUpDetails | null;
       referral?: ReferralDetails | null;
       discharge?: DischargeDetails | null;
+      pharmacyNote?: PharmacyMedicineNote | null;
     },
     nextRoute: 'DISCHARGE' | 'PHARMACY' | 'LAB' | 'FOLLOW_UP' | 'REFERRAL' | 'NONE' = 'NONE'
   ) => {
@@ -1653,6 +1843,10 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             data.referral !== undefined ? data.referral : (p.consultation?.referral ?? null),
           discharge:
             data.discharge !== undefined ? data.discharge : (p.consultation?.discharge ?? null),
+          pharmacyNote:
+            data.pharmacyNote !== undefined
+              ? data.pharmacyNote
+              : (p.consultation?.pharmacyNote ?? null),
           consultedAt: p.consultation?.consultedAt || `${dateStr} ${timeStr}`,
           consultedBy: data.doctor || p.doctor || effectiveUser?.name || currentUser?.name || 'Attending Doctor',
         };
@@ -1706,6 +1900,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           followUp: updatedConsultation.followUp,
           referral: updatedConsultation.referral,
           discharge: updatedConsultation.discharge,
+          pharmacyNote: updatedConsultation.pharmacyNote,
           createdAt: activeIdx >= 0 ? currentEncounters[activeIdx].createdAt : `${dateStr} ${timeStr}`,
         };
 
@@ -2204,6 +2399,9 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         findPatientsByPhone,
         findPatientByIdOrNumber,
         saveDoctorConsultation,
+        pharmacyInventory: scopedPharmacyInventory,
+        inventoryImportLogs: scopedInventoryImportLogs,
+        syncPharmacyInventoryCsv,
         doctorRxFavorites,
         loadDoctorRxFavorites,
         saveDoctorRxFavorite,

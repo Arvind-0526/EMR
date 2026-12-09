@@ -12,7 +12,9 @@ import {
   Send,
   User,
   AlertCircle,
+  FileText,
 } from 'lucide-react';
+import { buildPharmacyMedicineNote, formatUsd } from '../../utils/prescriptionPricingEngine';
 
 export const PharmacyView: React.FC = () => {
   const {
@@ -144,6 +146,17 @@ export const PharmacyView: React.FC = () => {
               pat.status === 'DISCHARGED' ||
               pat.status === 'COMPLETED' ||
               pat.status === 'FOLLOW_UP_SCHEDULED';
+            const pharmacyNote =
+              pat.consultation?.pharmacyNote ||
+              buildPharmacyMedicineNote({
+                patientId: pat.id,
+                patientNumber: pat.patientNumber || pat.token || pat.id,
+                patientName: pat.name,
+                visitId: pat.consultation?.consultationId || pat.token || pat.id,
+                doctorName: pat.doctor || 'Attending Doctor',
+                doctorId: pat.consultation?.doctorId,
+                prescriptions: rxItems,
+              });
 
             return (
               <div
@@ -190,6 +203,14 @@ export const PharmacyView: React.FC = () => {
                     >
                       <Printer className="w-3.5 h-3.5" />
                     </button>
+                    <button
+                      onClick={() => setPrintDoc({ type: 'pharmacyNote', patientId: pat.id })}
+                      className="px-2 py-1 text-[11px] font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 rounded border border-teal-200 inline-flex items-center gap-1"
+                      title="View & Print Structured Pharmacy Medicine Note"
+                    >
+                      <FileText className="w-3 h-3" />
+                      <span>Pharmacy Note</span>
+                    </button>
                   </div>
                 </div>
 
@@ -204,28 +225,85 @@ export const PharmacyView: React.FC = () => {
                         <th className="py-1.5 px-3">Dosage & Frequency</th>
                         <th className="py-1.5 px-3">Duration</th>
                         <th className="py-1.5 px-3">Instructions</th>
+                        <th className="py-1.5 px-3 text-right">Pricing / Payable</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 font-medium">
-                      {rxItems.map((item, idx) => (
-                        <tr key={`${item.id || 'rx'}-${idx}`} className="hover:bg-slate-50/50">
-                          <td className="py-2 px-3 text-slate-400 font-mono">{idx + 1}</td>
-                          <td className="py-2 px-3 font-semibold text-slate-900">
-                            {item.medicine} <span className="text-purple-700">({item.strength})</span>
-                          </td>
-                          <td className="py-2 px-3 text-slate-600">{item.form}</td>
-                          <td className="py-2 px-3 text-slate-800">
-                            {item.dosage} · {item.frequency}
-                          </td>
-                          <td className="py-2 px-3 text-slate-700">{item.duration}</td>
-                          <td className="py-2 px-3 text-slate-500 text-[11px]">
-                            {item.timing} · {item.instructions || 'As directed'}
-                          </td>
-                        </tr>
-                      ))}
+                      {rxItems.map((item, idx) => {
+                        const pricedLine = pharmacyNote?.lines[idx];
+                        return (
+                          <tr key={`${item.id || 'rx'}-${idx}`} className="hover:bg-slate-50/50">
+                            <td className="py-2 px-3 text-slate-400 font-mono">{idx + 1}</td>
+                            <td className="py-2 px-3 font-semibold text-slate-900">
+                              <div>
+                                {item.medicine} {item.strength ? <span className="text-purple-700">({item.strength})</span> : null}
+                              </div>
+                              {item.batchNumber && (
+                                <div className="text-[10px] font-mono text-slate-500">
+                                  {item.medicineCode} · Batch {item.batchNumber}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 text-slate-600">{item.form}</td>
+                            <td className="py-2 px-3 text-slate-800">
+                              {item.dosage} · {item.frequency}
+                            </td>
+                            <td className="py-2 px-3 text-slate-700">{item.duration}</td>
+                            <td className="py-2 px-3 text-slate-500 text-[11px]">
+                              {item.timing} · {item.instructions || 'As directed'}
+                            </td>
+                            <td className="py-2 px-3 text-right">
+                              {pricedLine && (pricedLine.retailUnitPrice > 0 || pricedLine.buyingCost > 0) ? (
+                                <div>
+                                  <span className="font-mono font-bold text-slate-900">
+                                    {formatUsd(pricedLine.linePayableTotal)}
+                                  </span>
+                                  <div className="text-[10px] text-slate-500">
+                                    {pricedLine.primaryTag}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
+
+                {/* Structured Financial Summary Bar */}
+                {pharmacyNote && pharmacyNote.totalRetailValue > 0 && (
+                  <div className="mb-3 p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-3 text-slate-700">
+                      <span>
+                        Free Allowance (Buying):{' '}
+                        <strong className="font-mono text-emerald-700">
+                          {formatUsd(pharmacyNote.freeAllowanceUsedBuyingCost)} / $2.00
+                        </strong>
+                      </span>
+                      <span>
+                        Retail:{' '}
+                        <strong className="font-mono">
+                          {formatUsd(pharmacyNote.totalRetailValue)}
+                        </strong>
+                      </span>
+                      <span>
+                        Subsidy:{' '}
+                        <strong className="font-mono text-teal-700">
+                          -{formatUsd(pharmacyNote.totalDiscountSubsidy)}
+                        </strong>
+                      </span>
+                    </div>
+                    <div className="text-slate-900 font-bold">
+                      Net Patient Payable:{' '}
+                      <span className="font-mono text-sm">
+                        {formatUsd(pharmacyNote.netAmountPayable)}
+                      </span>
+                    </div>
+                  </div>
+                )}
 
                 {/* Actions Footer */}
                 <div className="pt-3 border-t border-slate-200 flex items-center justify-between">

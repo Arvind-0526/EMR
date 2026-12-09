@@ -1,10 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Bookmark,
   Check,
   CheckCircle2,
+  FileText,
+  Package,
   Pencil,
   Pill,
   Plus,
@@ -17,7 +20,21 @@ import {
   X,
 } from 'lucide-react';
 import { MEDICINES_DATA, MedicinePreset } from '../../data/medicines';
-import { DoctorPrescriptionFavorite, PrescriptionItem } from '../../types/emr';
+import {
+  DoctorPrescriptionFavorite,
+  PharmacyInventoryItem,
+  PrescriptionItem,
+} from '../../types/emr';
+import {
+  calculatePrescriptionPricing,
+  formatUsd,
+  GroupedMedicineInventory,
+  groupInventoryByMedicine,
+  parsePrescribedUnitCount,
+  previewCandidateEligibility,
+  PricingRuleTag,
+  selectBestBatchForMedicine,
+} from '../../utils/prescriptionPricingEngine';
 import { SearchableSelect } from '../common/SearchableSelect';
 import {
   ALL_ROUTE_OPTIONS,
@@ -38,6 +55,8 @@ interface DoctorPrescriptionSubTabProps {
   doctorId: string;
   doctorName: string;
   hospitalId?: string;
+  pharmacyInventory?: PharmacyInventoryItem[];
+  todayYmd?: string;
   onSaveFavorite: (
     fav: Omit<DoctorPrescriptionFavorite, 'id' | 'createdAt' | 'updatedAt'> & {
       id?: string;
@@ -46,10 +65,32 @@ interface DoctorPrescriptionSubTabProps {
   onDeleteFavorite: (favoriteId: string) => void;
   onSaveDraft: () => void;
   onPrintRx: () => void;
+  onPreviewPharmacyNote?: () => void;
   onSendToPharmacy: () => void;
   onCompleteAndSend: () => void;
   saveFeedback: string | null;
 }
+
+const getPricingBadgeClass = (tag: PricingRuleTag): string => {
+  if (tag === 'FREE ($2.00 Rule)') {
+    return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+  }
+  if (tag === '50% OFF RETAIL') {
+    return 'bg-amber-50 text-amber-800 border-amber-200';
+  }
+  return 'bg-slate-100 text-slate-700 border-slate-200';
+};
+
+const inferFormFromUnitType = (unitType?: string): string => {
+  const u = (unitType || '').toLowerCase();
+  if (u.includes('caps')) return 'Capsule';
+  if (u.includes('syrup') || u.includes('ml') || u.includes('bottle')) return 'Syrup';
+  if (u.includes('drop')) return 'Drops';
+  if (u.includes('inj') || u.includes('vial') || u.includes('amp')) return 'Injection';
+  if (u.includes('cream') || u.includes('oint') || u.includes('tube')) return 'Ointment';
+  if (u.includes('inhal')) return 'Inhaler';
+  return 'Tablet';
+};
 
 interface SmartInlineFieldProps {
   label: string;
@@ -145,19 +186,28 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
   doctorId,
   doctorName,
   hospitalId,
+  pharmacyInventory = [],
+  todayYmd,
   onSaveFavorite,
   onDeleteFavorite,
   onSaveDraft,
   onPrintRx,
+  onPreviewPharmacyNote,
   onSendToPharmacy,
   onCompleteAndSend,
   saveFeedback,
 }) => {
+  const resolvedTodayYmd = useMemo(
+    () => todayYmd || new Date().toISOString().slice(0, 10),
+    [todayYmd]
+  );
+
   const [medSearchQuery, setMedSearchQuery] = useState('');
   const [showMedDropdown, setShowMedDropdown] = useState(false);
   const [duplicateWarning, setDuplicateWarning] = useState<{
     medicine: string;
     preset?: MedicinePreset;
+    inventoryGroup?: GroupedMedicineInventory;
   } | null>(null);
 
   // Favorites popover & save/edit modal state
@@ -169,17 +219,114 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
   const [favDraftItems, setFavDraftItems] = useState<Omit<PrescriptionItem, 'id'>[]>([]);
   const [favFeedback, setFavFeedback] = useState<string | null>(null);
 
-  const matchingMedicines = useMemo(() => {
+  const groupedInventory = useMemo(
+    () => groupInventoryByMedicine(pharmacyInventory, resolvedTodayYmd),
+    [pharmacyInventory, resolvedTodayYmd]
+  );
+
+  const matchingInventoryGroups = useMemo(() => {
     const q = medSearchQuery.trim().toLowerCase();
-    if (!q) return MEDICINES_DATA.slice(0, 12);
-    return MEDICINES_DATA.filter(
-      (m) =>
-        m.name.toLowerCase().includes(q) ||
-        m.category.toLowerCase().includes(q) ||
-        m.defaultStrength.toLowerCase().includes(q) ||
-        m.defaultForm.toLowerCase().includes(q)
-    ).slice(0, 14);
-  }, [medSearchQuery]);
+    if (!q) return groupedInventory.slice(0, 10);
+    return groupedInventory
+      .filter(
+        (g) =>
+          g.medicineName.toLowerCase().includes(q) ||
+          g.genericName.toLowerCase().includes(q) ||
+          g.medicineCode.toLowerCase().includes(q) ||
+          g.category.toLowerCase().includes(q)
+      )
+      .slice(0, 12);
+  }, [groupedInventory, medSearchQuery]);
+
+  const matchingMedicines = useMemo(() => {
+    const invNames = new Set(
+      groupedInventory.map((g) => g.medicineName.toLowerCase())
+    );
+    const q = medSearchQuery.trim().toLowerCase();
+    const pool = MEDICINES_DATA.filter((m) => !invNames.has(m.name.toLowerCase()));
+    if (!q) return pool.slice(0, 10);
+    return pool
+      .filter(
+        (m) =>
+          m.name.toLowerCase().includes(q) ||
+          m.category.toLowerCase().includes(q) ||
+          m.defaultStrength.toLowerCase().includes(q) ||
+          m.defaultForm.toLowerCase().includes(q)
+      )
+      .slice(0, 12);
+  }, [medSearchQuery, groupedInventory]);
+
+  // Live $2.00 Allowance Pricing Calculation across the current prescription lines
+  const pricingSummary = useMemo(() => {
+    return calculatePrescriptionPricing(
+      prescriptions.map((rx) => {
+        const matchedGroup = groupedInventory.find(
+          (g) =>
+            (rx.medicineCode && g.medicineCode === rx.medicineCode) ||
+            g.medicineName.toLowerCase() === rx.medicine.trim().toLowerCase()
+        );
+        const matchedBatch =
+          matchedGroup?.allBatches.find((b) => b.batchNumber === rx.batchNumber) ||
+          matchedGroup?.bestBatch;
+
+        const qtyCount = parsePrescribedUnitCount(rx);
+        const buyingCost =
+          typeof rx.buyingCost === 'number'
+            ? rx.buyingCost
+            : matchedBatch?.buyingCost ?? 0;
+        const retailUnitPrice =
+          typeof rx.retailUnitPrice === 'number'
+            ? rx.retailUnitPrice
+            : matchedBatch?.retailPrice ?? 0;
+
+        return {
+          medicineCode: rx.medicineCode || matchedGroup?.medicineCode || '',
+          medicineName: rx.medicine,
+          batchNumber: rx.batchNumber || matchedBatch?.batchNumber || '',
+          unitType: rx.unitType || matchedBatch?.unitType || rx.form || 'units',
+          prescribedQty: qtyCount,
+          buyingCost,
+          retailUnitPrice,
+        };
+      })
+    );
+  }, [prescriptions, groupedInventory]);
+
+  // Cumulative batch usage map so multiple Rx cards targeting the same batch are totaled
+  const batchUsageTotals = useMemo(() => {
+    const map = new Map<string, number>();
+    prescriptions.forEach((rx) => {
+      if (!rx.medicineCode || !rx.batchNumber) return;
+      const key = `${rx.medicineCode}::${rx.batchNumber}`;
+      map.set(key, (map.get(key) || 0) + parsePrescribedUnitCount(rx));
+    });
+    return map;
+  }, [prescriptions]);
+
+  const inventoryStockViolationCount = useMemo(() => {
+    let violations = 0;
+    prescriptions.forEach((rx) => {
+      const matchedGroup = groupedInventory.find(
+        (g) =>
+          (rx.medicineCode && g.medicineCode === rx.medicineCode) ||
+          g.medicineName.toLowerCase() === rx.medicine.trim().toLowerCase()
+      );
+      if (!matchedGroup) return;
+      const batch =
+        matchedGroup.allBatches.find((b) => b.batchNumber === rx.batchNumber) ||
+        matchedGroup.bestBatch;
+      if (!batch) {
+        violations += 1;
+        return;
+      }
+      const key = `${batch.medicineCode}::${batch.batchNumber}`;
+      const used = batchUsageTotals.get(key) ?? parsePrescribedUnitCount(rx);
+      if (batch.expiryDate < resolvedTodayYmd || batch.availableStock <= 0 || used > batch.availableStock) {
+        violations += 1;
+      }
+    });
+    return violations;
+  }, [prescriptions, groupedInventory, batchUsageTotals, resolvedTodayYmd]);
 
   const filteredFavorites = useMemo(() => {
     const q = favSearchQuery.trim().toLowerCase();
@@ -193,8 +340,50 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
 
   const buildPrescriptionFromPreset = (
     medName: string,
-    preset?: MedicinePreset
+    preset?: MedicinePreset,
+    invGroup?: GroupedMedicineInventory
   ): PrescriptionItem => {
+    const bestBatch = invGroup
+      ? selectBestBatchForMedicine(invGroup.allBatches, resolvedTodayYmd) || invGroup.allBatches[0]
+      : undefined;
+
+    if (bestBatch) {
+      const inferredForm = preset?.defaultForm || inferFormFromUnitType(bestBatch.unitType);
+      const defaultQty = preset
+        ? calculatePrescribedQuantity(
+            preset.defaultDosage,
+            preset.defaultFrequency,
+            preset.defaultDuration,
+            inferredForm
+          ) || `1 ${bestBatch.unitType}`
+        : `1 ${bestBatch.unitType}`;
+
+      const itemBase: PrescriptionItem = {
+        id: `RX-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        medicine: invGroup?.medicineName || medName.trim(),
+        medicineCode: invGroup?.medicineCode || bestBatch.medicineCode,
+        genericName: invGroup?.genericName || bestBatch.genericName,
+        batchNumber: bestBatch.batchNumber,
+        expiryDate: bestBatch.expiryDate,
+        unitType: bestBatch.unitType,
+        buyingCost: bestBatch.buyingCost,
+        retailUnitPrice: bestBatch.retailPrice,
+        strength: preset?.defaultStrength || '',
+        form: inferredForm,
+        dosage: preset?.defaultDosage || '',
+        frequency: preset?.defaultFrequency || '',
+        duration: preset?.defaultDuration || '',
+        quantity: defaultQty,
+        prescribedQtyNum: parsePrescribedUnitCount({ quantity: defaultQty, dosage: preset?.defaultDosage || '' }),
+        quantityManualOverride: false,
+        timing: preset?.defaultTiming || '',
+        route: preset?.defaultRoute || getFormHelperProfile(inferredForm).defaultRoute,
+        instructions: preset?.instructions || '',
+        doctorId,
+      };
+      return itemBase;
+    }
+
     if (preset) {
       const autoQty = calculatePrescribedQuantity(
         preset.defaultDosage,
@@ -211,6 +400,7 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
         frequency: preset.defaultFrequency || '',
         duration: preset.defaultDuration || '',
         quantity: autoQty || '',
+        prescribedQtyNum: parsePrescribedUnitCount({ quantity: autoQty || '', dosage: preset.defaultDosage }),
         quantityManualOverride: false,
         timing: preset.defaultTiming || '',
         route: preset.defaultRoute || getFormHelperProfile(preset.defaultForm).defaultRoute,
@@ -229,6 +419,7 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
       frequency: '',
       duration: '',
       quantity: '',
+      prescribedQtyNum: 1,
       quantityManualOverride: false,
       timing: '',
       route: 'Oral',
@@ -240,31 +431,69 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
   const handleSelectOrAddMedicine = (
     medName: string,
     preset?: MedicinePreset,
-    allowDuplicate = false
+    allowDuplicate = false,
+    explicitInventoryGroup?: GroupedMedicineInventory
   ) => {
     const trimmed = medName.trim();
     if (!trimmed) return;
 
+    const resolvedInventory =
+      explicitInventoryGroup ||
+      groupedInventory.find(
+        (g) =>
+          g.medicineName.toLowerCase() === trimmed.toLowerCase() ||
+          g.medicineCode.toLowerCase() === trimmed.toLowerCase()
+      );
+
     const resolvedPreset =
       preset ||
-      MEDICINES_DATA.find((m) => m.name.toLowerCase() === trimmed.toLowerCase());
-    const canonicalName = resolvedPreset?.name || trimmed;
+      MEDICINES_DATA.find(
+        (m) =>
+          m.name.toLowerCase() === trimmed.toLowerCase() ||
+          (resolvedInventory &&
+            (resolvedInventory.medicineName.toLowerCase().includes(m.name.toLowerCase()) ||
+              m.name.toLowerCase().includes(resolvedInventory.medicineName.toLowerCase())))
+      );
+    const canonicalName = resolvedInventory?.medicineName || resolvedPreset?.name || trimmed;
 
     const alreadyExists = prescriptions.some(
       (rx) => rx.medicine.trim().toLowerCase() === canonicalName.toLowerCase()
     );
 
     if (alreadyExists && !allowDuplicate) {
-      setDuplicateWarning({ medicine: canonicalName, preset: resolvedPreset });
+      setDuplicateWarning({
+        medicine: canonicalName,
+        preset: resolvedPreset,
+        inventoryGroup: resolvedInventory,
+      });
       setShowMedDropdown(false);
       return;
     }
 
-    const item = buildPrescriptionFromPreset(canonicalName, resolvedPreset);
+    const item = buildPrescriptionFromPreset(canonicalName, resolvedPreset, resolvedInventory);
     onChangePrescriptions((prev) => [...prev, item]);
     setMedSearchQuery('');
     setShowMedDropdown(false);
     setDuplicateWarning(null);
+  };
+
+  const handleSelectBatchForRx = (id: string, batch: PharmacyInventoryItem) => {
+    onChangePrescriptions((prev) =>
+      prev.map((rx) =>
+        rx.id === id
+          ? {
+              ...rx,
+              medicineCode: batch.medicineCode,
+              genericName: batch.genericName,
+              batchNumber: batch.batchNumber,
+              expiryDate: batch.expiryDate,
+              unitType: batch.unitType,
+              buyingCost: batch.buyingCost,
+              retailUnitPrice: batch.retailPrice,
+            }
+          : rx
+      )
+    );
   };
 
   const handleUpdateField = (
@@ -314,6 +543,11 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
           }
         }
 
+        updated.prescribedQtyNum = parsePrescribedUnitCount({
+          quantity: updated.quantity,
+          dosage: updated.dosage,
+        });
+
         return updated;
       })
     );
@@ -333,6 +567,10 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
           ...rx,
           quantityManualOverride: false,
           quantity: nextQty || '',
+          prescribedQtyNum: parsePrescribedUnitCount({
+            quantity: nextQty || '',
+            dosage: rx.dosage,
+          }),
         };
       })
     );
@@ -421,10 +659,26 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
         }
         existingNames.add(key);
         addedCount += 1;
+        const matchedGroup = groupedInventory.find(
+          (g) =>
+            (item.medicineCode && g.medicineCode === item.medicineCode) ||
+            g.medicineName.toLowerCase() === key
+        );
+        const liveBatch = matchedGroup
+          ? selectBestBatchForMedicine(matchedGroup.allBatches, resolvedTodayYmd) || matchedGroup.allBatches[0]
+          : undefined;
         next.push({
           ...item,
           id: `RX-FAV-${Date.now()}-${idx}-${Math.floor(Math.random() * 1000)}`,
           doctorId,
+          medicineCode: liveBatch?.medicineCode || item.medicineCode,
+          genericName: liveBatch?.genericName || item.genericName,
+          batchNumber: liveBatch?.batchNumber || item.batchNumber,
+          expiryDate: liveBatch?.expiryDate || item.expiryDate,
+          unitType: liveBatch?.unitType || item.unitType,
+          buyingCost: liveBatch ? liveBatch.buyingCost : item.buyingCost,
+          retailUnitPrice: liveBatch ? liveBatch.retailPrice : item.retailUnitPrice,
+          prescribedQtyNum: parsePrescribedUnitCount(item),
         });
       });
       return next;
@@ -509,24 +763,122 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
-                  if (matchingMedicines.length === 1) {
+                  if (matchingInventoryGroups.length === 1 && matchingInventoryGroups[0].totalAvailableStock > 0) {
+                    handleSelectOrAddMedicine(
+                      matchingInventoryGroups[0].medicineName,
+                      undefined,
+                      false,
+                      matchingInventoryGroups[0]
+                    );
+                  } else if (matchingMedicines.length === 1) {
                     handleSelectOrAddMedicine(matchingMedicines[0].name, matchingMedicines[0]);
                   } else if (medSearchQuery.trim()) {
                     handleSelectOrAddMedicine(medSearchQuery);
                   }
                 }
               }}
-              placeholder="Type medicine name (e.g. Paracetamol, Pantoprazole, Amoxicillin, Cetirizine...)"
+              placeholder="Type medicine name, generic, or code (live stock & $2.00 eligibility shown)..."
               aria-label="Search medicine catalog"
               className="w-full pl-9 pr-3 py-2.5 text-xs bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 outline-none focus:border-teal-600"
             />
           </div>
           <p className="text-[11px] text-slate-500 mt-1">
-            Selecting a catalog medicine populates verified details only; manual entries leave dose/strength for you to specify.
+            Selecting a catalog medicine populates verified details only; synced pharmacy items auto-select the earliest non-expired batch and live $2.00 allowance badge.
           </p>
 
-          {showMedDropdown && (matchingMedicines.length > 0 || medSearchQuery.trim()) && (
-            <div className="absolute left-0 right-0 top-[42px] bg-white border border-slate-200 rounded-xl shadow-lg max-h-64 overflow-y-auto z-30 divide-y divide-slate-100">
+          {showMedDropdown && (matchingInventoryGroups.length > 0 || matchingMedicines.length > 0 || medSearchQuery.trim()) && (
+            <div className="absolute left-0 right-0 top-[42px] bg-white border border-slate-200 rounded-xl shadow-lg max-h-72 overflow-y-auto z-30 divide-y divide-slate-100">
+              {matchingInventoryGroups.length > 0 && (
+                <div className="bg-slate-50 px-3.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-teal-800 flex items-center justify-between">
+                  <span>Pharmacy Stock Inventory (Live Synced)</span>
+                  <span>Remaining $2.00 Pool: {formatUsd(pricingSummary.remainingFreeQuota)}</span>
+                </div>
+              )}
+
+              {matchingInventoryGroups.map((group) => {
+                const best = group.bestBatch || group.allBatches[0];
+                const isExpiredOnly = !best || best.expiryDate < resolvedTodayYmd;
+                const isOutOfStock = group.totalAvailableStock <= 0 || !best || best.availableStock <= 0;
+                const isLowStock = !isOutOfStock && group.totalAvailableStock <= 10;
+                const candidateTag = best
+                  ? previewCandidateEligibility(best.buyingCost, pricingSummary.remainingFreeQuota)
+                  : 'FULL PRICE';
+
+                return (
+                  <button
+                    key={`inv-${group.medicineCode}`}
+                    type="button"
+                    disabled={isOutOfStock || isExpiredOnly}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      if (isOutOfStock || isExpiredOnly) return;
+                      handleSelectOrAddMedicine(group.medicineName, undefined, false, group);
+                    }}
+                    className={`w-full px-3.5 py-2.5 text-left text-xs flex items-center justify-between gap-2 ${
+                      isOutOfStock || isExpiredOnly
+                        ? 'bg-rose-50/40 opacity-75 cursor-not-allowed'
+                        : 'hover:bg-teal-50 cursor-pointer'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-slate-900">{group.medicineName}</span>
+                        <span className="text-[10px] font-mono text-slate-500">[{group.medicineCode}]</span>
+                        {best && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${getPricingBadgeClass(
+                              candidateTag
+                            )}`}
+                          >
+                            {candidateTag}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                        {group.genericName || 'Generic N/A'} · {group.category || 'Pharmacy'} · Batch{' '}
+                        <span className="font-mono">{best?.batchNumber || '-'}</span> · Exp{' '}
+                        <span className={isExpiredOnly ? 'text-rose-600 font-semibold' : ''}>
+                          {best?.expiryDate || '-'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="text-right shrink-0 space-y-1">
+                      <div>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                            isExpiredOnly
+                              ? 'bg-rose-100 text-rose-700'
+                              : isOutOfStock
+                              ? 'bg-rose-100 text-rose-700'
+                              : isLowStock
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-100 text-emerald-700'
+                          }`}
+                        >
+                          {isExpiredOnly
+                            ? 'Expired Batch'
+                            : isOutOfStock
+                            ? `0 ${group.unitType} (Out)`
+                            : `${group.totalAvailableStock} ${group.unitType}${isLowStock ? ' · Low' : ''}`}
+                        </span>
+                      </div>
+                      {best && (
+                        <div className="text-[10px] font-mono text-slate-500">
+                          Buy {formatUsd(best.buyingCost)} · Retail {formatUsd(best.retailPrice)}
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+
+              {matchingMedicines.length > 0 && (
+                <div className="bg-slate-50 px-3.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  EMR Medicine Catalog (No Synced Stock Batch)
+                </div>
+              )}
+
               {matchingMedicines.map((m) => (
                 <button
                   key={`${m.name}-${m.defaultStrength}`}
@@ -550,6 +902,9 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
               ))}
 
               {medSearchQuery.trim() &&
+                !matchingInventoryGroups.some(
+                  (g) => g.medicineName.toLowerCase() === medSearchQuery.trim().toLowerCase()
+                ) &&
                 !matchingMedicines.some(
                   (m) => m.name.toLowerCase() === medSearchQuery.trim().toLowerCase()
                 ) && (
@@ -582,7 +937,8 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
                   handleSelectOrAddMedicine(
                     duplicateWarning.medicine,
                     duplicateWarning.preset,
-                    true
+                    true,
+                    duplicateWarning.inventoryGroup
                   )
                 }
                 className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold text-[11px] cursor-pointer"
@@ -821,14 +1177,39 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
               const isPrn = isPrnOrComplexSchedule(rx.frequency);
               const needsPrnQuantity = isPrn && !(rx.quantity || '').trim();
 
+              const matchedGroup = groupedInventory.find(
+                (g) =>
+                  (rx.medicineCode && g.medicineCode === rx.medicineCode) ||
+                  g.medicineName.toLowerCase() === rx.medicine.trim().toLowerCase()
+              );
+              const activeBatch =
+                matchedGroup?.allBatches.find((b) => b.batchNumber === rx.batchNumber) ||
+                matchedGroup?.bestBatch ||
+                matchedGroup?.allBatches[0];
+              const linePricing = pricingSummary.lines[rxIdx];
+              const prescribedUnits = parsePrescribedUnitCount(rx);
+              const batchKey = activeBatch ? `${activeBatch.medicineCode}::${activeBatch.batchNumber}` : '';
+              const totalBatchRequested = batchKey
+                ? batchUsageTotals.get(batchKey) ?? prescribedUnits
+                : prescribedUnits;
+              const isBatchExpired = Boolean(activeBatch && activeBatch.expiryDate < resolvedTodayYmd);
+              const isBatchOutOfStock = Boolean(activeBatch && activeBatch.availableStock <= 0);
+              const isExceedingStock = Boolean(
+                activeBatch && !isBatchOutOfStock && totalBatchRequested > activeBatch.availableStock
+              );
+
               return (
                 <div
                   key={`${rx.id || 'rx'}-${rxIdx}`}
-                  className="p-3.5 bg-slate-50/70 border border-slate-200 rounded-xl text-xs space-y-2.5"
+                  className={`p-3.5 rounded-xl text-xs space-y-2.5 border ${
+                    isBatchExpired || isBatchOutOfStock || isExceedingStock
+                      ? 'bg-rose-50/40 border-rose-300'
+                      : 'bg-slate-50/70 border-slate-200'
+                  }`}
                 >
                   {/* Card Top Bar */}
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
                       <span className="text-[10px] font-mono text-slate-400 shrink-0">
                         #{rxIdx + 1}
                       </span>
@@ -841,6 +1222,15 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
                         aria-label={`Medicine Name #${rxIdx + 1}`}
                         className="font-bold text-slate-900 text-sm bg-transparent border-b border-transparent hover:border-slate-300 focus:border-teal-600 focus:bg-white rounded px-1 -mx-1 outline-none min-w-[140px] flex-1"
                       />
+                      {linePricing && (linePricing.buyingCost > 0 || linePricing.retailUnitPrice > 0) && (
+                        <span
+                          className={`px-2 py-0.5 rounded-full border text-[10px] font-bold shrink-0 ${getPricingBadgeClass(
+                            linePricing.primaryTag
+                          )}`}
+                        >
+                          {linePricing.primaryTag} · {formatUsd(linePricing.linePayableTotal)}
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
@@ -1013,6 +1403,77 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
                       className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:border-teal-600"
                     />
                   </div>
+
+                  {/* Live Batch Stock & $2.00 Pricing Breakdown Strip */}
+                  {activeBatch && (
+                    <div className="pt-2 border-t border-slate-200/80 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
+                            <Package className="w-3.5 h-3.5 text-teal-700" />
+                            <span>Batch:</span>
+                          </span>
+                          <select
+                            value={activeBatch.batchNumber}
+                            onChange={(e) => {
+                              const picked = matchedGroup?.allBatches.find(
+                                (b) => b.batchNumber === e.target.value
+                              );
+                              if (picked) handleSelectBatchForRx(rx.id, picked);
+                            }}
+                            className="px-2 py-0.5 bg-white border border-slate-300 rounded text-[11px] font-mono text-slate-800 outline-none focus:border-teal-600"
+                          >
+                            {(matchedGroup?.allBatches || [activeBatch]).map((b) => (
+                              <option key={b.batchNumber} value={b.batchNumber}>
+                                {b.batchNumber} (Exp {b.expiryDate} · {b.availableStock} {b.unitType})
+                              </option>
+                            ))}
+                          </select>
+
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-semibold ${
+                              isBatchExpired || isBatchOutOfStock || isExceedingStock
+                                ? 'bg-rose-100 text-rose-700'
+                                : activeBatch.availableStock <= 10
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-emerald-100 text-emerald-700'
+                            }`}
+                          >
+                            Stock: {activeBatch.availableStock} {activeBatch.unitType} · Billing {prescribedUnits} {activeBatch.unitType}
+                          </span>
+                        </div>
+
+                        {linePricing && (
+                          <div className="text-[11px] text-slate-600 font-mono">
+                            Retail {formatUsd(linePricing.retailUnitPrice)}/u · Line Total{' '}
+                            <strong className="text-slate-900">
+                              {formatUsd(linePricing.linePayableTotal)}
+                            </strong>
+                          </div>
+                        )}
+                      </div>
+
+                      {linePricing && (
+                        <div className="text-[11px] text-slate-600 bg-white/80 border border-slate-200/80 rounded-lg px-2.5 py-1.5">
+                          <span className="font-semibold text-slate-700">Pricing Rule Breakdown:</span>{' '}
+                          {linePricing.unitBreakdown}
+                        </div>
+                      )}
+
+                      {(isBatchExpired || isBatchOutOfStock || isExceedingStock) && (
+                        <div className="flex items-center gap-1.5 text-[11px] font-semibold text-rose-700 bg-rose-100/80 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {isBatchExpired
+                              ? `Batch ${activeBatch.batchNumber} expired on ${activeBatch.expiryDate}. Select a non-expired batch.`
+                              : isBatchOutOfStock
+                              ? `Batch ${activeBatch.batchNumber} is out of stock (0 ${activeBatch.unitType}).`
+                              : `Prescribed quantity (${totalBatchRequested} ${activeBatch.unitType}) exceeds available stock (${activeBatch.availableStock} ${activeBatch.unitType}). Reduce quantity before sending.`}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -1022,11 +1483,82 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
             No medications prescribed yet. Search the medicine catalog or apply a favorite above.
           </div>
         )}
+
+        {/* Live $2.00 Free Allowance & Patient Financial Summary */}
+        {prescriptions.length > 0 && (
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-slate-900">
+                $2.00 Buying-Cost Free Allowance &amp; Patient Pricing Summary
+              </div>
+              <div className="flex items-center gap-2 text-[11px] font-semibold">
+                <span className="text-teal-700">
+                  Used: {formatUsd(pricingSummary.freeAllowanceUsedBuyingCost)} /{' '}
+                  {formatUsd(pricingSummary.freeBuyingLimit)}
+                </span>
+                <span className="text-slate-400">•</span>
+                <span className="text-slate-600">
+                  Remaining: {formatUsd(pricingSummary.remainingFreeQuota)}
+                </span>
+              </div>
+            </div>
+
+            <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-teal-600 transition-all duration-300"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    (pricingSummary.freeAllowanceUsedBuyingCost /
+                      pricingSummary.freeBuyingLimit) *
+                      100
+                  )}%`,
+                }}
+              />
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="bg-white p-2 rounded-lg border border-slate-200/80">
+                <div className="text-[10px] text-slate-500">Free Pool Used (Cost)</div>
+                <div className="font-bold text-emerald-700 font-mono mt-0.5">
+                  {formatUsd(pricingSummary.freeAllowanceUsedBuyingCost)}
+                </div>
+              </div>
+              <div className="bg-white p-2 rounded-lg border border-slate-200/80">
+                <div className="text-[10px] text-slate-500">Total Retail Value</div>
+                <div className="font-bold text-slate-800 font-mono mt-0.5">
+                  {formatUsd(pricingSummary.totalRetailValue)}
+                </div>
+              </div>
+              <div className="bg-white p-2 rounded-lg border border-slate-200/80">
+                <div className="text-[10px] text-slate-500">Total Discount / Subsidy</div>
+                <div className="font-bold text-teal-700 font-mono mt-0.5">
+                  -{formatUsd(pricingSummary.totalDiscountSubsidy)}
+                </div>
+              </div>
+              <div className="bg-white p-2 rounded-lg border border-teal-200">
+                <div className="text-[10px] text-slate-500">Net Payable by Patient</div>
+                <div className="font-bold text-slate-900 font-mono mt-0.5">
+                  {formatUsd(pricingSummary.netAmountPayable)}
+                </div>
+              </div>
+            </div>
+
+            {inventoryStockViolationCount > 0 && (
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  {inventoryStockViolationCount} medication line(s) exceed available pharmacy stock or reference an expired batch.
+                </span>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Bottom Action Bar matching workspace screenshots */}
       <div className="bg-white border border-slate-200/90 rounded-2xl px-4 py-3 shadow-2xs flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={onSaveDraft}
@@ -1042,6 +1574,16 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
             <Printer className="w-3.5 h-3.5" />
             <span>Print Rx</span>
           </button>
+          {onPreviewPharmacyNote && (
+            <button
+              type="button"
+              onClick={onPreviewPharmacyNote}
+              className="px-4 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-xl inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Pharmacy Medicine Note</span>
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-3">

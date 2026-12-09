@@ -57,6 +57,12 @@ import {
   isPrnOrComplexSchedule,
 } from './prescriptionHelpers';
 import { getHospitalDateTimeParts } from '../../utils/timezone';
+import {
+  buildPharmacyMedicineNote,
+  groupInventoryByMedicine,
+  parsePrescribedUnitCount,
+  selectBestBatchForMedicine,
+} from '../../utils/prescriptionPricingEngine';
 
 type MainDoctorTab = 'queue' | 'workspace' | 'history' | 'templates';
 type WorkspaceSubTab = 'assessment' | 'lab' | 'prescription' | 'outcome';
@@ -193,6 +199,7 @@ export const DoctorView: React.FC = () => {
     setSelectedPatientId,
     updatePatientStatus,
     saveDoctorConsultation,
+    pharmacyInventory,
     doctorRxFavorites,
     saveDoctorRxFavorite,
     deleteDoctorRxFavorite,
@@ -723,6 +730,52 @@ export const DoctorView: React.FC = () => {
           }
         : null;
 
+    const enrichedPrescriptions = prescriptions.map((rx) => {
+      const grouped = groupInventoryByMedicine(pharmacyInventory, consultationDateYmd);
+      const matchedGroup = grouped.find(
+        (g) =>
+          (rx.medicineCode && g.medicineCode === rx.medicineCode) ||
+          g.medicineName.toLowerCase() === rx.medicine.trim().toLowerCase()
+      );
+      const batch = matchedGroup
+        ? matchedGroup.allBatches.find((b) => b.batchNumber === rx.batchNumber) ||
+          selectBestBatchForMedicine(matchedGroup.allBatches, consultationDateYmd) ||
+          matchedGroup.allBatches[0]
+        : undefined;
+      const qtyCount = parsePrescribedUnitCount(rx);
+      if (!batch) {
+        return {
+          ...rx,
+          prescribedQtyNum: qtyCount,
+        };
+      }
+      return {
+        ...rx,
+        medicineCode: rx.medicineCode || batch.medicineCode,
+        genericName: rx.genericName || batch.genericName,
+        batchNumber: rx.batchNumber || batch.batchNumber,
+        expiryDate: rx.expiryDate || batch.expiryDate,
+        unitType: rx.unitType || batch.unitType,
+        buyingCost: typeof rx.buyingCost === 'number' ? rx.buyingCost : batch.buyingCost,
+        retailUnitPrice:
+          typeof rx.retailUnitPrice === 'number' ? rx.retailUnitPrice : batch.retailPrice,
+        prescribedQtyNum: qtyCount,
+      };
+    });
+
+    const pharmacyNote =
+      enrichedPrescriptions.length > 0
+        ? buildPharmacyMedicineNote({
+            patientId: activePatient.id,
+            patientNumber: activePatient.patientNumber || activePatient.token || activePatient.id,
+            patientName: activePatient.name,
+            visitId: consultationId,
+            doctorName: activePatient.doctor || doctorDisplayName,
+            doctorId: activeDoctorId,
+            prescriptions: enrichedPrescriptions,
+          })
+        : null;
+
     return {
       consultationId,
       doctorId: activeDoctorId,
@@ -736,11 +789,12 @@ export const DoctorView: React.FC = () => {
       diagnoses,
       doctorNotes: doctorNotes.trim(),
       generalAdvice: Array.from(new Set([...generalAdvice, ...dischargeAdviceChips])),
-      prescriptions,
+      prescriptions: enrichedPrescriptions,
       labOrders,
       followUp: followUpPayload,
       referral: referralPayload,
       discharge: dischargePayload,
+      pharmacyNote,
     };
   };
 
@@ -762,6 +816,16 @@ export const DoctorView: React.FC = () => {
       'NONE'
     );
     setPrintDoc({ type: 'prescription', patientId: activePatient.id });
+  };
+
+  const handlePreviewPharmacyNote = () => {
+    if (!activePatient) return;
+    saveDoctorConsultation(
+      activePatient.id,
+      buildConsultationPayload('DRAFT'),
+      'NONE'
+    );
+    setPrintDoc({ type: 'pharmacyNote', patientId: activePatient.id });
   };
 
   const handleRequestCompleteAndSend = (
@@ -812,7 +876,10 @@ export const DoctorView: React.FC = () => {
     if (!confirmSendState.open) return null;
     const route = resolveIntendedRoute(confirmSendState.explicitRoute);
 
-    // Prevent incomplete PRN or manual medication submission
+    // Prevent incomplete PRN or manual medication submission + enforce live pharmacy stock guard
+    const groupedStock = groupInventoryByMedicine(pharmacyInventory, consultationDateYmd);
+    const batchUsage = new Map<string, number>();
+
     for (const rx of prescriptions) {
       if (!rx.medicine.trim()) {
         return 'Each medication card must have a medicine name.';
@@ -822,6 +889,33 @@ export const DoctorView: React.FC = () => {
       }
       if (isPrnOrComplexSchedule(rx.frequency) && !(rx.quantity || '').trim()) {
         return `Enter manual Quantity for "${rx.medicine}" because it uses an As Needed (PRN) schedule.`;
+      }
+
+      const matchedGroup = groupedStock.find(
+        (g) =>
+          (rx.medicineCode && g.medicineCode === rx.medicineCode) ||
+          g.medicineName.toLowerCase() === rx.medicine.trim().toLowerCase()
+      );
+      if (matchedGroup) {
+        const batch =
+          matchedGroup.allBatches.find((b) => b.batchNumber === rx.batchNumber) ||
+          selectBestBatchForMedicine(matchedGroup.allBatches, consultationDateYmd) ||
+          matchedGroup.allBatches[0];
+        if (!batch) {
+          return `No valid inventory batch found for "${rx.medicine}".`;
+        }
+        if (batch.expiryDate < consultationDateYmd) {
+          return `Selected batch ${batch.batchNumber} for "${rx.medicine}" is expired (${batch.expiryDate}). Select a valid batch.`;
+        }
+        if (batch.availableStock <= 0) {
+          return `"${rx.medicine}" (Batch ${batch.batchNumber}) is out of stock (0 ${batch.unitType}).`;
+        }
+        const key = `${batch.medicineCode}::${batch.batchNumber}`;
+        const nextTotal = (batchUsage.get(key) || 0) + parsePrescribedUnitCount(rx);
+        batchUsage.set(key, nextTotal);
+        if (nextTotal > batch.availableStock) {
+          return `Prescribed quantity (${nextTotal} ${batch.unitType}) for "${rx.medicine}" exceeds available stock (${batch.availableStock} ${batch.unitType}) in Batch ${batch.batchNumber}.`;
+        }
       }
     }
 
@@ -1578,12 +1672,15 @@ export const DoctorView: React.FC = () => {
                       doctorId={activeDoctorId}
                       doctorName={doctorDisplayName}
                       hospitalId={currentHospitalId}
+                      pharmacyInventory={pharmacyInventory}
+                      todayYmd={consultationDateYmd}
                       onSaveFavorite={(fav) => saveDoctorRxFavorite(fav)}
                       onDeleteFavorite={(favId) =>
                         deleteDoctorRxFavorite(favId, activeDoctorId)
                       }
                       onSaveDraft={handleSaveDraft}
                       onPrintRx={handlePrintRx}
+                      onPreviewPharmacyNote={handlePreviewPharmacyNote}
                       onSendToPharmacy={() => handleRequestCompleteAndSend('PHARMACY')}
                       onCompleteAndSend={() => handleRequestCompleteAndSend()}
                       saveFeedback={saveFeedback}

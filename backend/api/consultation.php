@@ -99,6 +99,9 @@ function ensureConsultationSchema(PDO $pdo): void {
             if (!in_array('outcome_type', $consultCols, true)) {
                 $pdo->exec("ALTER TABLE `consultations` ADD COLUMN `outcome_type` VARCHAR(30) NULL AFTER `status`");
             }
+            if (!in_array('pharmacy_note_json', $consultCols, true)) {
+                $pdo->exec("ALTER TABLE `consultations` ADD COLUMN `pharmacy_note_json` JSON NULL AFTER `outcome_type`");
+            }
         }
 
         $rxCols = getTableColumns($pdo, 'prescriptions', true);
@@ -114,6 +117,30 @@ function ensureConsultationSchema(PDO $pdo): void {
             }
             if (!in_array('sort_order', $rxCols, true)) {
                 $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `sort_order` INT NOT NULL DEFAULT 0 AFTER `instructions`");
+            }
+            if (!in_array('medicine_code', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `medicine_code` VARCHAR(64) NULL AFTER `medicine`");
+            }
+            if (!in_array('generic_name', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `generic_name` VARCHAR(200) NULL AFTER `medicine_code`");
+            }
+            if (!in_array('batch_number', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `batch_number` VARCHAR(80) NULL AFTER `generic_name`");
+            }
+            if (!in_array('expiry_date', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `expiry_date` VARCHAR(20) NULL AFTER `batch_number`");
+            }
+            if (!in_array('unit_type', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `unit_type` VARCHAR(50) NULL AFTER `expiry_date`");
+            }
+            if (!in_array('prescribed_qty_num', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `prescribed_qty_num` DECIMAL(10,2) NULL AFTER `quantity`");
+            }
+            if (!in_array('buying_cost', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `buying_cost` DECIMAL(10,2) NULL AFTER `prescribed_qty_num`");
+            }
+            if (!in_array('retail_unit_price', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `retail_unit_price` DECIMAL(10,2) NULL AFTER `buying_cost`");
             }
         }
     } catch (Throwable $e) {
@@ -223,6 +250,7 @@ $doctorName = trim($data['doctor'] ?? $data['consultedBy'] ?? 'Attending Doctor'
 $hospitalId = trim($data['hospitalId'] ?? '') ?: null;
 $draftStatus = $nextRoute === 'NONE' ? 'DRAFT' : 'SUBMITTED';
 $outcomeType = $data['outcomeType'] ?? null;
+$pharmacyNoteJson = !empty($data['pharmacyNote']) ? json_encode($data['pharmacyNote']) : null;
 
 $pdo->beginTransaction();
 try {
@@ -246,7 +274,8 @@ try {
                 general_advice = :adv,
                 next_route = :route,
                 status = :status,
-                outcome_type = :outType
+                outcome_type = :outType,
+                pharmacy_note_json = :pnote
             WHERE id = :cid
         ');
         $stmtUpd->execute([
@@ -262,6 +291,7 @@ try {
             ':route' => $nextRoute,
             ':status' => $draftStatus,
             ':outType' => $outcomeType,
+            ':pnote' => $pharmacyNoteJson,
             ':cid' => $consultationId,
         ]);
     } else {
@@ -269,9 +299,9 @@ try {
             INSERT INTO consultations (
                 consultation_uid, patient_id, doctor_id, hospital_id, doctor_name, chief_complaint,
                 history_of_present_illness, clinical_examination, doctor_notes, treatment_plan,
-                general_advice, consulted_at, next_route, status, outcome_type
+                general_advice, consulted_at, next_route, status, outcome_type, pharmacy_note_json
             ) VALUES (
-                :uid, :pid, :docId, :hospId, :doc, :cc, :hpi, :exam, :notes, :plan, :adv, NOW(), :route, :status, :outType
+                :uid, :pid, :docId, :hospId, :doc, :cc, :hpi, :exam, :notes, :plan, :adv, NOW(), :route, :status, :outType, :pnote
             )
         ');
         $stmt->execute([
@@ -289,6 +319,7 @@ try {
             ':route' => $nextRoute,
             ':status' => $draftStatus,
             ':outType' => $outcomeType,
+            ':pnote' => $pharmacyNoteJson,
         ]);
         $consultationId = (int)$pdo->lastInsertId();
     }
@@ -318,24 +349,34 @@ try {
         $rxRowStatus = $nextRoute === 'NONE' ? 'Draft' : 'Pending';
         $stmtRx = $pdo->prepare('
             INSERT INTO prescriptions (
-                id, consultation_id, patient_id, doctor_id, medicine, strength, form,
-                dosage, frequency, duration, quantity, quantity_manual_override,
-                timing, route, instructions, sort_order, status
+                id, consultation_id, patient_id, doctor_id, medicine, medicine_code, generic_name,
+                batch_number, expiry_date, unit_type, strength, form,
+                dosage, frequency, duration, quantity, prescribed_qty_num, buying_cost, retail_unit_price,
+                quantity_manual_override, timing, route, instructions, sort_order, status
             ) VALUES (
-                :id, :cid, :pid, :docId, :med, :str, :form,
-                :dos, :freq, :dur, :qty, :qtyMan,
-                :time, :route, :ins, :sortOrder, :status
+                :id, :cid, :pid, :docId, :med, :medCode, :genName,
+                :batchNum, :expDate, :unitType, :str, :form,
+                :dos, :freq, :dur, :qty, :qtyNum, :buyCost, :retPrice,
+                :qtyMan, :time, :route, :ins, :sortOrder, :status
             )
             ON DUPLICATE KEY UPDATE
                 consultation_id = VALUES(consultation_id),
                 doctor_id = VALUES(doctor_id),
                 medicine = VALUES(medicine),
+                medicine_code = VALUES(medicine_code),
+                generic_name = VALUES(generic_name),
+                batch_number = VALUES(batch_number),
+                expiry_date = VALUES(expiry_date),
+                unit_type = VALUES(unit_type),
                 strength = VALUES(strength),
                 form = VALUES(form),
                 dosage = VALUES(dosage),
                 frequency = VALUES(frequency),
                 duration = VALUES(duration),
                 quantity = VALUES(quantity),
+                prescribed_qty_num = VALUES(prescribed_qty_num),
+                buying_cost = VALUES(buying_cost),
+                retail_unit_price = VALUES(retail_unit_price),
                 quantity_manual_override = VALUES(quantity_manual_override),
                 timing = VALUES(timing),
                 route = VALUES(route),
@@ -351,12 +392,20 @@ try {
                 ':pid' => $patientId,
                 ':docId' => $rx['doctorId'] ?? $doctorId,
                 ':med' => $rx['medicine'] ?? 'Medicine',
+                ':medCode' => $rx['medicineCode'] ?? null,
+                ':genName' => $rx['genericName'] ?? null,
+                ':batchNum' => $rx['batchNumber'] ?? null,
+                ':expDate' => $rx['expiryDate'] ?? null,
+                ':unitType' => $rx['unitType'] ?? null,
                 ':str' => $rx['strength'] ?? '',
                 ':form' => $rx['form'] ?? 'Tablet',
                 ':dos' => $rx['dosage'] ?? '',
                 ':freq' => $rx['frequency'] ?? '',
                 ':dur' => $rx['duration'] ?? '',
                 ':qty' => $rx['quantity'] ?? '',
+                ':qtyNum' => isset($rx['prescribedQtyNum']) ? (float)$rx['prescribedQtyNum'] : null,
+                ':buyCost' => isset($rx['buyingCost']) ? (float)$rx['buyingCost'] : null,
+                ':retPrice' => isset($rx['retailUnitPrice']) ? (float)$rx['retailUnitPrice'] : null,
                 ':qtyMan' => !empty($rx['quantityManualOverride']) ? 1 : 0,
                 ':time' => $rx['timing'] ?? '',
                 ':route' => $rx['route'] ?? 'Oral',

@@ -491,6 +491,28 @@ export async function apiSyncNotifications(hospitalId?: string, role?: string) {
   return request(`notifications.php${qs ? `?${qs}` : ''}`);
 }
 
+// 14. Pharmacy Inventory CSV Sync & Import Logs
+export async function apiGetPharmacyInventory(hospitalId?: string) {
+  const qs = hospitalId ? `?hospitalId=${encodeURIComponent(hospitalId)}` : '';
+  return request(`pharmacy_inventory.php${qs}`);
+}
+
+export async function apiSyncPharmacyInventory(payload: {
+  hospitalId?: string;
+  uploadedBy: string;
+  filename: string;
+  snapshotDate: string;
+  totalRecords: number;
+  validRecords: number;
+  warningRecords: number;
+  rows: any[];
+}) {
+  return request('pharmacy_inventory.php', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function apiCreateNotification(notification: any) {
   return request('notifications.php', {
     method: 'POST',

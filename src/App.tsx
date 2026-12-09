@@ -15,6 +15,7 @@ import { DepartmentsView } from './components/admin/DepartmentsView';
 import { DoctorsManagementView } from './components/admin/DoctorsManagementView';
 import { ServiceCatalogueView } from './components/admin/ServiceCatalogueView';
 import { PricingManagementView } from './components/admin/PricingManagementView';
+import { PharmacyStockImportView } from './components/admin/PharmacyStockImportView';
 import { LoginHistoryView } from './components/admin/LoginHistoryView';
 import { SystemSettingsView } from './components/admin/SystemSettingsView';
 import { FrontDeskView } from './components/frontdesk/FrontDeskView';
@@ -101,6 +102,9 @@ const AppContent: React.FC = () => {
     }
     if (currentRoute === '/admin/pricing') {
       return <PricingManagementView />;
+    }
+    if (currentRoute === '/admin/pharmacy-stock') {
+      return <PharmacyStockImportView />;
     }
     if (currentRoute === '/admin/login-events') {
       return <LoginHistoryView />;

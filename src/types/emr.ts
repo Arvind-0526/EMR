@@ -64,6 +64,14 @@ export interface DiagnosisEntry {
 export interface PrescriptionItem {
   id: string;
   medicine: string;
+  medicineCode?: string;
+  genericName?: string;
+  batchNumber?: string;
+  expiryDate?: string;
+  unitType?: string;
+  prescribedQtyNum?: number;
+  buyingCost?: number;
+  retailUnitPrice?: number;
   strength: string;
   form: string; // Tablet, Capsule, Syrup, Suspension, Injection, Drops, Cream, Ointment, Inhaler, Spray, Suppository, Powder
   dosage: string; // Dose per administration e.g. "1 tablet", "5 mL"
@@ -75,6 +83,76 @@ export interface PrescriptionItem {
   route: string; // Oral, Topical, IV, IM, SC, Inhalation, Ophthalmic, etc.
   instructions?: string;
   doctorId?: string;
+}
+
+export interface PharmacyInventoryItem {
+  id: string;
+  hospitalId?: string;
+  medicineCode: string;
+  medicineName: string;
+  genericName: string;
+  category: string;
+  unitType: string;
+  batchNumber: string;
+  expiryDate: string; // YYYY-MM-DD
+  availableStock: number;
+  buyingCost: number;
+  retailPrice: number;
+  snapshotDate: string; // YYYY-MM-DD
+  updatedAt?: string;
+}
+
+export interface InventoryImportLog {
+  id: string;
+  hospitalId?: string;
+  uploadedBy: string;
+  uploadedAt: string;
+  filename: string;
+  snapshotDate: string;
+  totalRecords: number;
+  validRecords: number;
+  warningRecords: number;
+}
+
+export type PricingRuleTag = 'FREE ($2.00 Rule)' | '50% OFF RETAIL' | 'FULL PRICE';
+
+export interface PrescriptionLinePricing {
+  medicineCode: string;
+  medicineName: string;
+  genericName?: string;
+  batchNumber: string;
+  unitType: string;
+  prescribedQty: number;
+  buyingCost: number;
+  retailUnitPrice: number;
+  freeUnitsCount: number;
+  discountedUnitsCount: number;
+  fullPriceUnitsCount: number;
+  freeBuyingCostUsed: number;
+  patientUnitPrice: number;
+  linePayableTotal: number;
+  lineRetailTotal: number;
+  lineDiscountTotal: number;
+  primaryTag: PricingRuleTag;
+  unitBreakdown: string;
+}
+
+export interface PharmacyMedicineNote {
+  id: string;
+  patientId: string;
+  patientNumber: string;
+  patientName: string;
+  visitId: string;
+  doctorName: string;
+  doctorId?: string;
+  generatedAt: string;
+  freeBuyingLimit: number;
+  freeAllowanceUsedBuyingCost: number;
+  remainingFreeQuota: number;
+  totalRetailValue: number;
+  totalDiscountSubsidy: number;
+  netAmountPayable: number;
+  lines: PrescriptionLinePricing[];
 }
 
 export interface DoctorPrescriptionFavorite {
@@ -217,6 +295,7 @@ export interface PatientEncounter {
   followUp?: FollowUpDetails | null;
   referral?: ReferralDetails | null;
   discharge?: DischargeDetails | null;
+  pharmacyNote?: PharmacyMedicineNote | null;
   createdAt: string;
 }
 
@@ -267,6 +346,7 @@ export interface Patient {
     followUp?: FollowUpDetails | null;
     referral?: ReferralDetails | null;
     discharge?: DischargeDetails | null;
+    pharmacyNote?: PharmacyMedicineNote | null;
     consultedAt: string;
     consultedBy: string;
   };

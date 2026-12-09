@@ -3,6 +3,7 @@ import { useEMR } from '../../store/emrContext';
 import { useAdmin } from '../../store/adminContext';
 import { Printer, X, Activity } from 'lucide-react';
 import { formatTime12h, getHospitalDateTimeParts, getTimezoneShortLabel } from '../../utils/timezone';
+import { buildPharmacyMedicineNote, formatUsd } from '../../utils/prescriptionPricingEngine';
 
 export const PrintableDocument: React.FC = () => {
   const { printDoc, setPrintDoc, patients, hospitalTimezone } = useEMR();
@@ -20,6 +21,20 @@ export const PrintableDocument: React.FC = () => {
     .join(' · ') || 'Outpatient Clinical Department';
   const hospitalPhone = settings.contactPhone?.trim() || '';
   const hospitalReg = settings.registrationNumber?.trim() || '';
+  const rxItems = patient.consultation?.prescriptions || [];
+  const resolvedPharmacyNote =
+    patient.consultation?.pharmacyNote ||
+    (rxItems.length > 0
+      ? buildPharmacyMedicineNote({
+          patientId: patient.id,
+          patientNumber: patient.patientNumber || patient.token || patient.id,
+          patientName: patient.name,
+          visitId: patient.consultation?.consultationId || patient.token || patient.id,
+          doctorName: patient.doctor || 'Attending Doctor',
+          doctorId: patient.consultation?.doctorId,
+          prescriptions: rxItems,
+        })
+      : null);
 
   const handlePrint = () => {
     window.print();
@@ -220,6 +235,32 @@ export const PrintableDocument: React.FC = () => {
                   </ul>
                 </div>
               )}
+
+              {/* Compact Pricing Summary if inventory-backed medicines are present */}
+              {resolvedPharmacyNote && resolvedPharmacyNote.totalRetailValue > 0 && (
+                <div className="border border-slate-200 rounded p-3 bg-slate-50/70 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-slate-700">
+                    $2.00 Free Allowance Used:{' '}
+                    <span className="font-mono text-emerald-700">
+                      {formatUsd(resolvedPharmacyNote.freeAllowanceUsedBuyingCost)}
+                    </span>
+                    {' · '}Retail:{' '}
+                    <span className="font-mono">
+                      {formatUsd(resolvedPharmacyNote.totalRetailValue)}
+                    </span>
+                    {' · '}Subsidy:{' '}
+                    <span className="font-mono text-teal-700">
+                      -{formatUsd(resolvedPharmacyNote.totalDiscountSubsidy)}
+                    </span>
+                  </div>
+                  <div className="font-bold text-slate-900">
+                    Net Patient Payable:{' '}
+                    <span className="font-mono">
+                      {formatUsd(resolvedPharmacyNote.netAmountPayable)}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -360,6 +401,152 @@ export const PrintableDocument: React.FC = () => {
                   )}
                 <div className="text-slate-400 mt-1">Please proceed to Nurse Station for Vitals Recording</div>
               </div>
+            </div>
+          )}
+
+          {/* DOCUMENT SPECIFIC VIEW 5: STRUCTURED PHARMACY MEDICINE NOTE */}
+          {printDoc.type === 'pharmacyNote' && (
+            <div className="space-y-4">
+              <div className="border-b border-slate-200 pb-2 flex flex-wrap justify-between items-start gap-2">
+                <div>
+                  <h2 className="text-sm font-bold uppercase tracking-wider text-slate-800">
+                    Pharmacy Medicine Note &amp; Counter Billing Summary
+                  </h2>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Includes live batch allocation, unit breakdown, and $2.00 buying-cost free allowance calculation.
+                  </p>
+                </div>
+                <div className="text-right text-[11px] font-mono text-slate-600">
+                  <div>Visit ID: <strong>{resolvedPharmacyNote?.visitId || patient.token}</strong></div>
+                  <div>
+                    Generated:{' '}
+                    {resolvedPharmacyNote?.generatedAt
+                      ? new Date(resolvedPharmacyNote.generatedAt).toLocaleString()
+                      : `${hospNow.dateStr} ${hospNow.timeStr}`}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-slate-50 border border-slate-200 rounded p-3 text-xs">
+                <div>
+                  <span className="text-slate-500 block text-[10px]">Patient Name</span>
+                  <strong>{resolvedPharmacyNote?.patientName || patient.name}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block text-[10px]">Patient ID</span>
+                  <strong className="font-mono">{resolvedPharmacyNote?.patientId || patient.id}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block text-[10px]">Visit ID</span>
+                  <strong className="font-mono">{resolvedPharmacyNote?.visitId || patient.token}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block text-[10px]">Prescribing Doctor</span>
+                  <strong>{resolvedPharmacyNote?.doctorName || patient.doctor}</strong>
+                </div>
+              </div>
+
+              {resolvedPharmacyNote && resolvedPharmacyNote.lines.length > 0 ? (
+                <>
+                  <div className="border border-slate-200 rounded overflow-hidden">
+                    <table className="w-full text-[11px] text-left border-collapse">
+                      <thead className="bg-slate-100 text-slate-700 font-semibold border-b border-slate-200">
+                        <tr>
+                          <th className="py-2 px-2.5">Code</th>
+                          <th className="py-2 px-2.5">Medicine &amp; Batch</th>
+                          <th className="py-2 px-2.5 text-right">Qty / Unit</th>
+                          <th className="py-2 px-2.5">Unit Breakdown &amp; Tag</th>
+                          <th className="py-2 px-2.5 text-right">Retail / Unit</th>
+                          <th className="py-2 px-2.5 text-right">Patient / Unit</th>
+                          <th className="py-2 px-2.5 text-right">Line Payable</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {resolvedPharmacyNote.lines.map((line, i) => (
+                          <tr key={`${line.medicineCode || line.medicineName}-${i}`}>
+                            <td className="py-2 px-2.5 font-mono text-slate-500">
+                              {line.medicineCode || '-'}
+                            </td>
+                            <td className="py-2 px-2.5">
+                              <div className="font-bold text-slate-900">{line.medicineName}</div>
+                              <div className="text-[10px] font-mono text-slate-500">
+                                Batch: {line.batchNumber || 'Catalog'}
+                              </div>
+                            </td>
+                            <td className="py-2 px-2.5 text-right font-mono font-semibold text-slate-800">
+                              {line.prescribedQty} {line.unitType}
+                            </td>
+                            <td className="py-2 px-2.5">
+                              <span
+                                className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold mb-0.5 ${
+                                  line.primaryTag === 'FREE ($2.00 Rule)'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : line.primaryTag === '50% OFF RETAIL'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {line.primaryTag}
+                              </span>
+                              <div className="text-[10px] text-slate-600">{line.unitBreakdown}</div>
+                            </td>
+                            <td className="py-2 px-2.5 text-right font-mono text-slate-600">
+                              {formatUsd(line.retailUnitPrice)}
+                            </td>
+                            <td className="py-2 px-2.5 text-right font-mono text-slate-700">
+                              {formatUsd(line.patientUnitPrice)}
+                            </td>
+                            <td className="py-2 px-2.5 text-right font-mono font-bold text-slate-900">
+                              {formatUsd(line.linePayableTotal)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Prescription Financial Summary */}
+                  <div className="bg-slate-50 border border-slate-200 rounded p-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                        Free Allowance Used (Buying Cost)
+                      </div>
+                      <div className="text-base font-bold font-mono text-emerald-700 mt-0.5">
+                        {formatUsd(resolvedPharmacyNote.freeAllowanceUsedBuyingCost)} /{' '}
+                        {formatUsd(resolvedPharmacyNote.freeBuyingLimit)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                        Total Retail Value
+                      </div>
+                      <div className="text-base font-bold font-mono text-slate-800 mt-0.5">
+                        {formatUsd(resolvedPharmacyNote.totalRetailValue)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                        Total Discount / Subsidy Applied
+                      </div>
+                      <div className="text-base font-bold font-mono text-teal-700 mt-0.5">
+                        -{formatUsd(resolvedPharmacyNote.totalDiscountSubsidy)}
+                      </div>
+                    </div>
+                    <div className="bg-white border border-teal-200 rounded p-2">
+                      <div className="text-[10px] uppercase tracking-wider text-teal-800 font-semibold">
+                        Net Amount Payable by Patient
+                      </div>
+                      <div className="text-lg font-extrabold font-mono text-slate-900 mt-0.5">
+                        {formatUsd(resolvedPharmacyNote.netAmountPayable)}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="py-6 text-center text-xs text-slate-500 border border-dashed border-slate-300 rounded">
+                  No medications recorded for this visit.
+                </div>
+              )}
             </div>
           )}
 

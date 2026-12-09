@@ -429,6 +429,7 @@ CREATE TABLE IF NOT EXISTS `consultations` (
   `next_route` VARCHAR(50) NULL,
   `status` VARCHAR(20) NOT NULL DEFAULT 'DRAFT',
   `outcome_type` VARCHAR(30) NULL,
+  `pharmacy_note_json` JSON NULL,
   `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   FOREIGN KEY (`patient_id`) REFERENCES `patients`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -453,12 +454,20 @@ CREATE TABLE IF NOT EXISTS `prescriptions` (
   `patient_id` VARCHAR(50) NOT NULL,
   `doctor_id` VARCHAR(64) NULL,
   `medicine` VARCHAR(200) NOT NULL,
+  `medicine_code` VARCHAR(64) NULL,
+  `generic_name` VARCHAR(200) NULL,
+  `batch_number` VARCHAR(80) NULL,
+  `expiry_date` VARCHAR(20) NULL,
+  `unit_type` VARCHAR(50) NULL,
   `strength` VARCHAR(50) NOT NULL,
   `form` VARCHAR(50) NOT NULL,
   `dosage` VARCHAR(50) NOT NULL,
   `frequency` VARCHAR(50) NOT NULL,
   `duration` VARCHAR(50) NOT NULL,
   `quantity` VARCHAR(60) NULL,
+  `prescribed_qty_num` DECIMAL(10,2) NULL,
+  `buying_cost` DECIMAL(10,2) NULL,
+  `retail_unit_price` DECIMAL(10,2) NULL,
   `quantity_manual_override` TINYINT(1) NOT NULL DEFAULT 0,
   `timing` VARCHAR(50) NOT NULL,
   `route` VARCHAR(50) NOT NULL,
@@ -566,6 +575,39 @@ CREATE TABLE IF NOT EXISTS `lab_orders` (
   `results_json` TEXT NULL,
   `technician_notes` TEXT NULL,
   FOREIGN KEY (`patient_id`) REFERENCES `patients`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `pharmacy_inventory` (
+  `id` VARCHAR(64) PRIMARY KEY,
+  `hospital_id` VARCHAR(50) NOT NULL DEFAULT 'HOSP-001',
+  `medicine_code` VARCHAR(64) NOT NULL,
+  `medicine_name` VARCHAR(200) NOT NULL,
+  `generic_name` VARCHAR(200) NOT NULL DEFAULT '',
+  `category` VARCHAR(100) NOT NULL DEFAULT 'General',
+  `unit_type` VARCHAR(50) NOT NULL DEFAULT 'tablets',
+  `batch_number` VARCHAR(80) NOT NULL,
+  `expiry_date` DATE NOT NULL,
+  `available_stock` INT NOT NULL DEFAULT 0,
+  `buying_cost` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `retail_price` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  `snapshot_date` DATE NOT NULL,
+  `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY `uniq_hosp_med_batch` (`hospital_id`, `medicine_code`, `batch_number`),
+  INDEX `idx_pharm_inv_hosp_name` (`hospital_id`, `medicine_name`),
+  INDEX `idx_pharm_inv_expiry` (`expiry_date`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `inventory_import_logs` (
+  `id` VARCHAR(64) PRIMARY KEY,
+  `hospital_id` VARCHAR(50) NOT NULL DEFAULT 'HOSP-001',
+  `uploaded_by` VARCHAR(150) NOT NULL,
+  `imported_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `filename` VARCHAR(255) NOT NULL,
+  `snapshot_date` DATE NOT NULL,
+  `total_records` INT NOT NULL DEFAULT 0,
+  `valid_records` INT NOT NULL DEFAULT 0,
+  `warning_records` INT NOT NULL DEFAULT 0,
+  INDEX `idx_inv_logs_hosp_time` (`hospital_id`, `imported_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `notifications` (
