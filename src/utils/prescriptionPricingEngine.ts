@@ -1,4 +1,4 @@
-import {
+import type {
   PharmacyInventoryItem,
   PharmacyMedicineNote,
   PrescriptionItem,
@@ -148,6 +148,7 @@ export function parseAndValidateInventoryCsv(
   }
 
   const rows: CsvInventoryRowPreview[] = [];
+  const seenBatchKeys = new Map<string, number>();
   let latestSnapshotDate = '';
 
   for (let lineIdx = 1; lineIdx < rawLines.length; lineIdx += 1) {
@@ -176,6 +177,16 @@ export function parseAndValidateInventoryCsv(
     if (!medicineName) errors.push('Missing medicine_name');
     if (!batchNumber) errors.push('Missing batch_number');
     if (!unitType) errors.push('Missing unit_type');
+
+    if (medicineCode && batchNumber) {
+      const batchKey = `${medicineCode.toUpperCase()}||${batchNumber.toUpperCase()}`;
+      const firstRow = seenBatchKeys.get(batchKey);
+      if (firstRow !== undefined) {
+        errors.push(`Duplicate medicine_code + batch_number in CSV (matches row #${firstRow})`);
+      } else {
+        seenBatchKeys.set(batchKey, lineIdx + 1);
+      }
+    }
 
     if (!isValidCalendarDate(expiryDate)) {
       errors.push(`Invalid expiry_date (${expiryDate || 'blank'}; expected YYYY-MM-DD)`);

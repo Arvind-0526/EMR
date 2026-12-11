@@ -45,6 +45,7 @@ export const PharmacyStockImportView: React.FC = () => {
   const [selectedFileName, setSelectedFileName] = useState<string>('');
   const [parseResult, setParseResult] = useState<CsvInventoryParseResult | null>(null);
   const [previewFilter, setPreviewFilter] = useState<PreviewFilter>('all');
+  const [syncMode, setSyncMode] = useState<'snapshot' | 'merge'>('snapshot');
   const [isDragging, setIsDragging] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<{
@@ -114,6 +115,7 @@ export const PharmacyStockImportView: React.FC = () => {
         filename: selectedFileName || `pharmacy_stock_${latestSnapshotDate}.csv`,
         uploadedBy: currentUser?.name || 'Business Admin',
         snapshotDate: latestSnapshotDate,
+        syncMode,
         totalRecords: parseResult.totalRows,
         validRecords: parseResult.validRowsCount,
         warningRecords: parseResult.warningRowsCount,
@@ -123,7 +125,9 @@ export const PharmacyStockImportView: React.FC = () => {
       if (res.success) {
         setSyncMessage({
           type: 'success',
-          text: `Synced ${res.syncedCount} inventory batch record(s) atomically for snapshot ${latestSnapshotDate}.`,
+          text: `Synced ${res.syncedCount} inventory batch record(s) with exact CSV stock values (${
+            syncMode === 'snapshot' ? 'Full Daily Snapshot' : 'Batch Overwrite'
+          }) for ${latestSnapshotDate}.`,
         });
         setParseResult(null);
         setSelectedFileName('');
@@ -141,6 +145,15 @@ export const PharmacyStockImportView: React.FC = () => {
       setIsSyncing(false);
     }
   };
+
+  const existingBatchStockMap = useMemo(() => {
+    const map = new Map<string, number>();
+    pharmacyInventory.forEach((item) => {
+      const k = `${item.medicineCode.trim().toUpperCase()}||${item.batchNumber.trim().toUpperCase()}`;
+      map.set(k, item.availableStock);
+    });
+    return map;
+  }, [pharmacyInventory]);
 
   const filteredPreviewRows = useMemo(() => {
     if (!parseResult) return [];
@@ -291,12 +304,47 @@ export const PharmacyStockImportView: React.FC = () => {
               <div>
                 <h2 className="text-sm font-bold text-slate-800">Upload Daily Billing CSV</h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Re-uploading on the same day updates matching <code className="text-slate-700 bg-slate-100 px-1 rounded">medicine_code + batch_number</code> rows atomically without duplicates.
+                  Sets each medicine&apos;s stock and pricing to the exact values in your CSV report (never adds onto prior day stock).
                 </p>
               </div>
               <span className="text-xs font-medium text-slate-500">
                 Hospital Date ({hospitalTimezone}): <strong className="text-slate-700">{todayYmd}</strong>
               </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setSyncMode('snapshot')}
+                className={`text-left p-3 rounded-lg border transition-colors ${
+                  syncMode === 'snapshot'
+                    ? 'border-teal-600 bg-teal-50/70'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+              >
+                <div className="text-xs font-bold text-slate-900">
+                  Full Daily Snapshot (Recommended)
+                </div>
+                <div className="text-[11px] text-slate-600 mt-0.5">
+                  Replaces synced inventory with the exact CSV rows and stock counts; removes stale batches omitted from today&apos;s report.
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSyncMode('merge')}
+                className={`text-left p-3 rounded-lg border transition-colors ${
+                  syncMode === 'merge'
+                    ? 'border-teal-600 bg-teal-50/70'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+              >
+                <div className="text-xs font-bold text-slate-900">
+                  Partial Batch Overwrite
+                </div>
+                <div className="text-[11px] text-slate-600 mt-0.5">
+                  Overwrites stock and prices to the exact CSV values only for matching <code className="text-slate-700">medicine_code + batch_number</code> rows.
+                </div>
+              </button>
             </div>
 
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
@@ -512,6 +560,17 @@ export const PharmacyStockImportView: React.FC = () => {
                                   {Number.isFinite(row.availableStock) ? row.availableStock : '-'}
                                 </span>{' '}
                                 <span className="font-normal text-slate-500">{row.unitType}</span>
+                                {(() => {
+                                  const prevStock = existingBatchStockMap.get(
+                                    `${row.medicineCode.trim().toUpperCase()}||${row.batchNumber.trim().toUpperCase()}`
+                                  );
+                                  if (prevStock === undefined || prevStock === row.availableStock) return null;
+                                  return (
+                                    <div className="text-[10px] font-mono text-teal-700 font-normal">
+                                      Was {prevStock} &rarr; Set {row.availableStock}
+                                    </div>
+                                  );
+                                })()}
                               </td>
                               <td className="py-2.5 px-3 text-right font-mono text-slate-800">
                                 {Number.isFinite(row.buyingCost) ? formatUsd(row.buyingCost) : '-'}

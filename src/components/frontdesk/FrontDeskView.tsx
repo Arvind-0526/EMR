@@ -1,11 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../../store/authContext';
 import { useEMR } from '../../store/emrContext';
+import { useAdmin } from '../../store/adminContext';
 import { isAdminPortalRole } from '../../types/auth';
 import { SmartAutocomplete } from '../autocomplete/SmartAutocomplete';
-import { SYMPTOMS_DATA, getRecommendedDepartment } from '../../data/symptoms';
+import { SYMPTOMS_DATA } from '../../data/symptoms';
 import { DEPARTMENTS_LIST } from '../../data/doctors';
-import { Gender, PriorityLevel, AppointmentType, Patient } from '../../types/emr';
+import { Gender, PriorityLevel, AppointmentType, Patient, Doctor } from '../../types/emr';
+import {
+  departmentsMatch,
+  matchComplaintToDepartmentsAndDoctors,
+  normalizeDepartmentName,
+} from '../../utils/departmentRouting';
 import {
   Printer,
   CheckCircle2,
@@ -81,6 +87,7 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
     findPatientsByPhone,
     checkOutPatient,
   } = useEMR();
+  const { departments: hospitalDepartments, doctorProfiles } = useAdmin();
 
   const openNurseTriage = (patientId: string) => {
     setSelectedPatientId(patientId);
@@ -144,7 +151,10 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
   const [emergencyContact, setEmergencyContact] = useState('');
   const [bloodGroup, setBloodGroup] = useState('O+');
   const [symptoms, setSymptoms] = useState<string[]>([]);
+  const [complaintQuery, setComplaintQuery] = useState('');
   const [department, setDepartment] = useState('General Medicine');
+  const [manualDepartmentOverride, setManualDepartmentOverride] = useState(false);
+  const [showAllDoctorsOverride, setShowAllDoctorsOverride] = useState(false);
   const [doctor, setDoctor] = useState('');
   const [priority, setPriority] = useState<PriorityLevel>('Normal');
   const [appointmentType, setAppointmentType] = useState<AppointmentType>('Walk-in');
@@ -161,51 +171,163 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
     appointmentTime?: string;
   }>({});
 
+  // Unified list of active doctors (EMRContext + any Admin DoctorProfiles not yet synced)
+  const routableDoctors = useMemo<Doctor[]>(() => {
+    const merged: Doctor[] = [...doctors];
+    doctorProfiles.forEach((dp) => {
+      if (!dp.name) return;
+      const alreadyPresent = merged.some(
+        (d) =>
+          d.name.trim().toLowerCase() === dp.name.trim().toLowerCase() ||
+          d.id === dp.doctorCode
+      );
+      if (!alreadyPresent) {
+        merged.push({
+          id: dp.doctorCode || dp.id,
+          name: dp.name,
+          department: dp.department,
+          specialization: dp.specialization,
+          room: dp.room,
+          phone: dp.phone,
+          status: dp.status || (dp.isAcceptingPatients ? 'Available' : 'Off Duty'),
+          queueCount: 0,
+          hospitalId: dp.hospitalId,
+        });
+      }
+    });
+    return merged;
+  }, [doctors, doctorProfiles]);
+
+  // Merged list of active departments (configured active hospital departments first; deactivated departments excluded)
+  const inactiveCanonDepartments = useMemo(() => {
+    return new Set(
+      hospitalDepartments
+        .filter((d) => d.isActive === false)
+        .map((d) => normalizeDepartmentName(d.name))
+    );
+  }, [hospitalDepartments]);
+
+  const allDepartments = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const addDept = (raw?: string) => {
+      const trimmed = (raw || '').trim();
+      if (!trimmed) return;
+      const canon = normalizeDepartmentName(trimmed);
+      if (inactiveCanonDepartments.has(canon) || seen.has(canon)) return;
+      seen.add(canon);
+      list.push(trimmed);
+    };
+    hospitalDepartments
+      .filter((d) => d.isActive !== false)
+      .forEach((d) => addDept(d.name));
+    routableDoctors.forEach((d) => addDept(d.department));
+    if (hospitalDepartments.length === 0) {
+      DEPARTMENTS_LIST.forEach((d) => addDept(d));
+    }
+    return list;
+  }, [hospitalDepartments, routableDoctors, inactiveCanonDepartments]);
+
+  // Keep selected department aligned with active hospital departments (e.g. "General medicine" vs "General Medicine")
+  useEffect(() => {
+    if (allDepartments.length === 0) return;
+    const matched = allDepartments.find((d) => departmentsMatch(d, department));
+    if (matched && matched !== department) {
+      setDepartment(matched);
+    } else if (!matched && !manualDepartmentOverride) {
+      setDepartment(allDepartments[0]);
+    }
+  }, [allDepartments, department, manualDepartmentOverride]);
+
+  // Live Chief Complaint -> Department & Doctor routing result
+  const complaintRouting = useMemo(
+    () =>
+      matchComplaintToDepartmentsAndDoctors({
+        complaints: symptoms,
+        liveQuery: complaintQuery,
+        departments: hospitalDepartments,
+        doctors: routableDoctors,
+      }),
+    [symptoms, complaintQuery, hospitalDepartments, routableDoctors]
+  );
+
   // Sync selected doctor with live tenant doctors list if current selection isn't present
   useEffect(() => {
-    if (doctors.length === 0) return;
-    const deptMatches = doctors.filter((d) => d.department === department);
-    const pool = deptMatches.length > 0 ? deptMatches : doctors;
-    if (!pool.some((d) => d.name === doctor)) {
+    if (routableDoctors.length === 0) return;
+    const deptMatches = routableDoctors.filter((d) =>
+      departmentsMatch(d.department, department)
+    );
+    const pool =
+      complaintRouting.hasInput && complaintRouting.hasClearMatch && !manualDepartmentOverride && !showAllDoctorsOverride
+        ? complaintRouting.matchedDoctors
+        : deptMatches.length > 0 || manualDepartmentOverride
+        ? deptMatches
+        : routableDoctors;
+    if (pool.length > 0 && !pool.some((d) => d.name === doctor)) {
       setDoctor(pool[0].name);
     }
-  }, [doctors, department, doctor]);
-
-  // Merged list of departments (standard + any custom departments from live doctors)
-  const allDepartments = useMemo(() => {
-    const set = new Set<string>(DEPARTMENTS_LIST);
-    doctors.forEach((d) => {
-      if (d.department) set.add(d.department);
-    });
-    return Array.from(set);
-  }, [doctors]);
+  }, [routableDoctors, department, doctor, complaintRouting, manualDepartmentOverride, showAllDoctorsOverride]);
 
   // Multi-patient mobile lookup
   const matchedFamilyMembers = useMemo(() => {
     return findPatientsByPhone(phone);
   }, [phone, findPatientsByPhone]);
 
-  // Format symptoms options for SmartAutocomplete
+  // Format symptoms options for SmartAutocomplete (map suggestedDepartment to hospital's configured department name if present)
   const symptomOptions = useMemo(() => {
-    return SYMPTOMS_DATA.map((s) => ({
-      value: s.name,
-      label: s.name,
-      category: s.category,
-      secondary: s.suggestedDepartment,
-    }));
-  }, []);
+    return SYMPTOMS_DATA.map((s) => {
+      const configured = hospitalDepartments.find(
+        (d) => d.isActive !== false && departmentsMatch(d.name, s.suggestedDepartment)
+      );
+      return {
+        value: s.name,
+        label: s.name,
+        category: s.category,
+        secondary: configured ? configured.name : s.suggestedDepartment,
+      };
+    });
+  }, [hospitalDepartments]);
+
+  const applyComplaintRouting = (nextSymptoms: string[], nextQuery: string) => {
+    const routing = matchComplaintToDepartmentsAndDoctors({
+      complaints: nextSymptoms,
+      liveQuery: nextQuery,
+      departments: hospitalDepartments,
+      doctors: routableDoctors,
+    });
+
+    if (routing.hasInput && routing.hasClearMatch && routing.primaryDepartment) {
+      setManualDepartmentOverride(false);
+      setShowAllDoctorsOverride(false);
+      setDepartment(routing.primaryDepartment);
+      if (routing.matchedDoctors.length > 0) {
+        if (!routing.matchedDoctors.some((d) => d.name === doctor)) {
+          setDoctor(routing.matchedDoctors[0].name);
+        }
+      } else {
+        setDoctor('');
+      }
+    }
+  };
 
   // Update recommended department whenever symptoms change
   const handleSymptomsChange = (newSymptoms: string[]) => {
     setSymptoms(newSymptoms);
-    if (newSymptoms.length > 0) {
-      const recDept = getRecommendedDepartment(newSymptoms);
-      setDepartment(recDept);
+    setShowAllDoctorsOverride(false);
+    if (newSymptoms.length > 0 || complaintQuery.trim()) {
+      applyComplaintRouting(newSymptoms, complaintQuery);
+    } else {
+      setManualDepartmentOverride(false);
+    }
+  };
 
-      const matchDoc = doctors.find((d) => d.department === recDept) || doctors[0];
-      if (matchDoc) {
-        setDoctor(matchDoc.name);
-      }
+  const handleComplaintQueryChange = (nextQuery: string) => {
+    setComplaintQuery(nextQuery);
+    setShowAllDoctorsOverride(false);
+    if (symptoms.length > 0 || nextQuery.trim()) {
+      applyComplaintRouting(symptoms, nextQuery);
+    } else {
+      setManualDepartmentOverride(false);
     }
   };
 
@@ -223,16 +345,48 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
   };
 
   const handleDepartmentChange = (newDept: string) => {
+    setManualDepartmentOverride(true);
+    setShowAllDoctorsOverride(false);
     setDepartment(newDept);
-    const matchDoc = doctors.find((d) => d.department === newDept) || doctors[0];
-    if (matchDoc) {
-      setDoctor(matchDoc.name);
-    }
+    const matchDoc = routableDoctors.find((d) => departmentsMatch(d.department, newDept));
+    setDoctor(matchDoc ? matchDoc.name : '');
   };
 
-  // Doctors matching selected department
-  const availableDoctors = doctors.filter((d) => d.department === department);
-  const displayDoctors = availableDoctors.length > 0 ? availableDoctors : doctors;
+  // Doctors matching selected department or Chief Complaint filter
+  const departmentDoctors = useMemo(
+    () => routableDoctors.filter((d) => departmentsMatch(d.department, department)),
+    [routableDoctors, department]
+  );
+
+  const isFilteredByComplaint =
+    !showAllDoctorsOverride &&
+    !manualDepartmentOverride &&
+    complaintRouting.hasInput &&
+    complaintRouting.hasClearMatch;
+
+  const isUnmatchedComplaint =
+    !showAllDoctorsOverride &&
+    !manualDepartmentOverride &&
+    complaintRouting.hasInput &&
+    !complaintRouting.hasClearMatch;
+
+  const displayDoctors = useMemo(() => {
+    if (showAllDoctorsOverride) return routableDoctors;
+    if (manualDepartmentOverride) return departmentDoctors;
+    if (complaintRouting.hasInput) {
+      if (complaintRouting.hasClearMatch) {
+        return complaintRouting.matchedDoctors;
+      }
+      return routableDoctors;
+    }
+    return departmentDoctors.length > 0 ? departmentDoctors : routableDoctors;
+  }, [
+    showAllDoctorsOverride,
+    manualDepartmentOverride,
+    complaintRouting,
+    departmentDoctors,
+    routableDoctors,
+  ]);
 
   // Compute live waiting count per doctor from actual patients array
   const activeCountByDoctor = useMemo(() => {
@@ -282,6 +436,9 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
     setEmergencyContact('');
     setBloodGroup('O+');
     setSymptoms([]);
+    setComplaintQuery('');
+    setManualDepartmentOverride(false);
+    setShowAllDoctorsOverride(false);
     setPriority('Normal');
     setAppointmentType('Walk-in');
     setAppointmentDate('');
@@ -353,6 +510,13 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
     setUpdateFeedback(null);
   };
 
+  const resolvedEffectiveSymptoms = useMemo(() => {
+    const trimmed = complaintQuery.trim();
+    if (!trimmed) return symptoms;
+    if (symptoms.some((s) => s.toLowerCase() === trimmed.toLowerCase())) return symptoms;
+    return [...symptoms, trimmed];
+  }, [symptoms, complaintQuery]);
+
   const validateIntakeFields = (): boolean => {
     if (!name.trim()) {
       setFormError('Please enter the patient name.');
@@ -417,7 +581,7 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
       setFormError(apptDateErr || apptTimeErr || 'Please check appointment date and time.');
       return false;
     }
-    if (symptoms.length === 0) {
+    if (resolvedEffectiveSymptoms.length === 0) {
       setFormError('Please specify at least one symptom or problem.');
       return false;
     }
@@ -440,7 +604,7 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
       address: address.trim(),
       emergencyContact: emergencyContact.trim(),
       bloodGroup,
-      symptoms,
+      symptoms: resolvedEffectiveSymptoms,
       department,
       doctor,
       priority,
@@ -462,7 +626,7 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
         department,
         doctor,
         priority,
-        symptoms,
+        symptoms: resolvedEffectiveSymptoms,
         notes: appointmentNotes,
         changeReason: 'Updated from Front Desk Patient Profile',
       });
@@ -501,7 +665,7 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
       address: address.trim(),
       emergencyContact: emergencyContact.trim(),
       bloodGroup,
-      symptoms,
+      symptoms: resolvedEffectiveSymptoms,
       department,
       doctor,
       priority,
@@ -1442,14 +1606,80 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
                 </div>
 
                 <SmartAutocomplete
-                  placeholder="Type symptom (e.g., Fever, Headache, Cough, Foot Pain)..."
+                  placeholder="Type chief complaint (e.g., Fever, Cough, Leg Pain, Arm Pain)..."
                   value={symptoms}
                   onChange={handleSymptomsChange}
+                  onQueryChange={handleComplaintQueryChange}
                   options={symptomOptions}
                   multiple={true}
                   required={true}
                   inputClassName="rounded-lg border-slate-200"
                 />
+
+                {/* Live Chief Complaint Routing Status Banner */}
+                {isFilteredByComplaint && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-50/80 border border-emerald-200 text-xs text-emerald-900">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <GitBranch className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>
+                        Showing <strong>{complaintRouting.primaryDepartment}</strong> doctors
+                        {complaintRouting.matchReason ? ` (${complaintRouting.matchReason})` : ''}.
+                      </span>
+                    </div>
+                    {routableDoctors.length > displayDoctors.length && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllDoctorsOverride(true)}
+                        className="text-[11px] font-semibold text-emerald-800 hover:text-emerald-950 underline shrink-0 cursor-pointer"
+                      >
+                        Show all doctors ({routableDoctors.length})
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {isUnmatchedComplaint && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span>
+                        No exact department match found for &ldquo;
+                        {[...symptoms, complaintQuery.trim()].filter(Boolean).join(', ')}
+                        &rdquo;. Select a department manually above or choose from all available doctors below.
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {!complaintRouting.hasInput && !manualDepartmentOverride && !showAllDoctorsOverride && routableDoctors.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+                    <span>
+                      Enter or select a Chief Complaint above to automatically filter matching department doctors, or pick manually below.
+                    </span>
+                    {departmentDoctors.length > 0 && routableDoctors.length > departmentDoctors.length && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllDoctorsOverride(true)}
+                        className="font-semibold text-blue-700 hover:text-blue-900 underline shrink-0 cursor-pointer"
+                      >
+                        Show all ({routableDoctors.length})
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {showAllDoctorsOverride && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-blue-50 border border-blue-200 text-[11px] text-blue-900">
+                    <span>Showing all {routableDoctors.length} available doctors across departments.</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowAllDoctorsOverride(false)}
+                      className="font-semibold text-blue-700 hover:text-blue-950 underline shrink-0 cursor-pointer"
+                    >
+                      Re-apply department filter
+                    </button>
+                  </div>
+                )}
 
                 {/* Visual Doctor Routing Cards (replaces hidden dropdown; same consulting doctor selection) */}
                 {displayDoctors.length > 0 ? (
@@ -1462,7 +1692,12 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
                         <button
                           key={doc.id || doc.name}
                           type="button"
-                          onClick={() => setDoctor(doc.name)}
+                          onClick={() => {
+                            setDoctor(doc.name);
+                            if (doc.department && !departmentsMatch(doc.department, department)) {
+                              setDepartment(doc.department);
+                            }
+                          }}
                           className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
                             isSelected
                               ? 'border-blue-600 ring-2 ring-blue-500/15 bg-blue-50/30'
@@ -1475,7 +1710,7 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
                                 {doc.name}
                               </div>
                               <div className="text-xs text-slate-500 truncate mt-0.5">
-                                {doc.department || doc.specialization}
+                                {doc.department}{doc.specialization ? ` · ${doc.specialization}` : ''}
                               </div>
                             </div>
                             {doc.room && (
@@ -1504,8 +1739,19 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
                     })}
                   </div>
                 ) : (
-                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-500">
-                    No doctors found for {department}. Ask Hospital Admin to add doctors in Doctors Management.
+                  <div className="p-3.5 bg-amber-50/70 border border-amber-200 rounded-xl text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      No doctors found for <strong>{department}</strong>. Select another department manually above or ask Hospital Admin to assign a doctor in Doctors Management.
+                    </span>
+                    {routableDoctors.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllDoctorsOverride(true)}
+                        className="px-2.5 py-1 bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-md font-semibold text-[11px] shrink-0 cursor-pointer"
+                      >
+                        Show All Doctors ({routableDoctors.length})
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

@@ -123,6 +123,7 @@ interface EMRContextType {
     filename: string;
     uploadedBy: string;
     snapshotDate: string;
+    syncMode?: 'snapshot' | 'merge';
     totalRecords: number;
     validRecords: number;
     warningRecords: number;
@@ -146,6 +147,7 @@ interface EMRContextType {
   addAuditLog: (action: string, details: string, patientId?: string, patientName?: string) => void;
   resetDemoData: () => void;
   addDoctor: (doc: Doctor) => void;
+  updateDoctor: (identifier: string, updates: Partial<Doctor> & { oldName?: string }) => void;
 
   // Demo Journey Walker
   isDemoJourneyRunning: boolean;
@@ -284,7 +286,43 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch (e) { }
       return updated;
     });
-    api.apiAddDoctor(docWithHosp).catch(() => { });
+    api.apiAddDoctor({ ...docWithHosp, doctorCode: newDoc.id }).catch(() => { });
+  };
+
+  const updateDoctor = (identifier: string, updates: Partial<Doctor> & { oldName?: string }) => {
+    const { oldName, ...docUpdates } = updates;
+    setDoctors((prev) => {
+      let matched = false;
+      const updated = prev.map((d) => {
+        if (!belongsToHospital(d.hospitalId)) return d;
+        const isMatch =
+          d.id === identifier ||
+          d.id === `${currentHospitalId}-${identifier}` ||
+          (oldName && d.name.toLowerCase() === oldName.toLowerCase()) ||
+          (docUpdates.name && d.name.toLowerCase() === docUpdates.name.toLowerCase());
+        if (!isMatch) return d;
+        matched = true;
+        return { ...d, ...docUpdates };
+      });
+      if (!matched && docUpdates.name) {
+        updated.push({
+          id: `${currentHospitalId}-${identifier || `DOC-${Date.now()}`}`,
+          name: docUpdates.name,
+          department: docUpdates.department || 'General Medicine',
+          specialization: docUpdates.specialization || 'Consultant Physician',
+          room: docUpdates.room || 'Room 101',
+          phone: docUpdates.phone || '',
+          status: docUpdates.status || 'Available',
+          queueCount: docUpdates.queueCount ?? 0,
+          hospitalId: currentHospitalId,
+        });
+      }
+      try {
+        localStorage.setItem(STORAGE_KEY_DOCTORS, JSON.stringify(updated));
+      } catch (e) { }
+      return updated;
+    });
+    api.apiUpdateDoctor({ id: identifier, oldName, ...docUpdates }).catch(() => { });
   };
 
   const [currentRole, setCurrentRole] = useState<UserRole>('Front Desk');
@@ -392,6 +430,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     filename: string;
     uploadedBy: string;
     snapshotDate: string;
+    syncMode?: 'snapshot' | 'merge';
     totalRecords: number;
     validRecords: number;
     warningRecords: number;
@@ -399,8 +438,36 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }): Promise<{ success: boolean; syncedCount: number; logId?: string }> => {
     const nowIso = new Date().toISOString();
     const localLogId = `INVLOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const syncMode = params.syncMode === 'merge' ? 'merge' : 'snapshot';
 
     setAllPharmacyInventory((prev) => {
+      if (syncMode === 'snapshot') {
+        // Full daily snapshot: replace this hospital's inventory with the exact CSV rows & stock values
+        const otherHospitalItems = prev.filter((item) => !belongsToHospital(item.hospitalId));
+        const existingIdByKey = new Map<string, string>();
+        prev.forEach((item) => {
+          if (!belongsToHospital(item.hospitalId)) return;
+          const k = `${item.medicineCode.trim().toUpperCase()}||${item.batchNumber.trim().toUpperCase()}`;
+          existingIdByKey.set(k, item.id);
+        });
+
+        const snapshotItems: PharmacyInventoryItem[] = params.rows.map((row) => {
+          const key = `${row.medicineCode.trim().toUpperCase()}||${row.batchNumber.trim().toUpperCase()}`;
+          return {
+            ...row,
+            id:
+              existingIdByKey.get(key) ||
+              `INV-${currentHospitalId}-${row.medicineCode.trim()}-${row.batchNumber.trim()}`,
+            hospitalId: currentHospitalId,
+            availableStock: Number(row.availableStock),
+            updatedAt: nowIso,
+          };
+        });
+
+        return [...otherHospitalItems, ...snapshotItems];
+      }
+
+      // Partial/batch merge: overwrite matching (medicineCode + batchNumber) with exact CSV stock
       const next = [...prev];
       const indexByKey = new Map<string, number>();
       next.forEach((item, idx) => {
@@ -417,8 +484,9 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           id:
             existingIdx !== undefined
               ? next[existingIdx].id
-              : `INV-${currentHospitalId}-${row.medicineCode}-${row.batchNumber}`,
+              : `INV-${currentHospitalId}-${row.medicineCode.trim()}-${row.batchNumber.trim()}`,
           hospitalId: currentHospitalId,
+          availableStock: Number(row.availableStock),
           updatedAt: nowIso,
         };
         if (existingIdx !== undefined) {
@@ -447,13 +515,14 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     addAuditLog(
       'Pharmacy Stock Import',
-      `Synced ${params.validRecords} stock batch(es) from ${params.filename} (snapshot ${params.snapshotDate}).`
+      `Synced ${params.validRecords} stock batch(es) (${syncMode === 'snapshot' ? 'exact daily snapshot' : 'batch overwrite'}) from ${params.filename} (snapshot ${params.snapshotDate}).`
     );
 
     const apiRes = await api
       .apiSyncPharmacyInventory({
         hospitalId: currentHospitalId,
         ...params,
+        syncMode,
       })
       .catch(() => ({ success: false }));
 
@@ -663,7 +732,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
         }
 
-        const docRes = await api.apiGetDoctors();
+        const docRes = await api.apiGetDoctors(currentHospitalId);
         if (docRes && docRes.success && Array.isArray(docRes.doctors) && docRes.doctors.length > 0) {
           const normalizedDocs = docRes.doctors.map((d: any) => ({
             ...d,
@@ -2418,6 +2487,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addAuditLog,
         resetDemoData,
         addDoctor,
+        updateDoctor,
         backendStatus,
         checkBackendStatus,
         isDemoJourneyRunning,

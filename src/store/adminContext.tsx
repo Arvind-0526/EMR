@@ -13,6 +13,10 @@ import {
 import { useAuth } from './authContext';
 import { useEMR } from './emrContext';
 import * as api from '../services/api';
+import {
+  buildDefaultDepartmentsForHospital,
+  mergeMissingDefaultDepartments,
+} from '../data/defaultDepartments';
 
 interface AdminContextType {
   // Departments
@@ -20,6 +24,7 @@ interface AdminContextType {
   addDepartment: (dept: Omit<Department, 'id' | 'createdAt' | 'updatedAt'>) => Department;
   updateDepartment: (id: string, updates: Partial<Department>) => void;
   toggleDepartmentStatus: (id: string) => void;
+  seedDefaultDepartmentsForHospital: (hospitalId: string) => void;
 
   // Services & Categories
   categories: ServiceCategory[];
@@ -344,7 +349,48 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       let cancelled = false;
       (async () => {
         try {
-          const [hospRes, setRes] = await Promise.all([
+          const docRes = await api.apiGetDoctors(activeHospId);
+      if (docRes && docRes.success && Array.isArray(docRes.doctors) && docRes.doctors.length > 0) {
+        const backendDocs = docRes.doctors.filter((d: any) =>
+          d.hospitalId ? d.hospitalId === activeHospId : activeHospId === 'HOSP-001'
+        );
+        if (backendDocs.length > 0) {
+          setDoctorProfiles((prev) => {
+            const next = [...prev];
+            backendDocs.forEach((bd: any) => {
+              const bdName = String(bd.name || '').trim().toLowerCase();
+              const bdCode = String(bd.doctorCode || `DOC-${bd.id}`).trim().toLowerCase();
+              const exists = next.some(
+                (dp) =>
+                  belongsToHospital(dp.hospitalId) &&
+                  (dp.name.trim().toLowerCase() === bdName ||
+                    dp.doctorCode.trim().toLowerCase() === bdCode)
+              );
+              if (!exists && bd.name) {
+                next.push({
+                  id: `doc-${bd.id || Date.now()}`,
+                  userId: String(bd.userId || bd.id || bdCode),
+                  doctorCode: bd.doctorCode || `DOC-${bd.id}`,
+                  name: bd.name,
+                  specialization: bd.specialization || 'Consultant Physician',
+                  department: bd.department || 'General Medicine',
+                  room: bd.room || 'Room 101',
+                  phone: bd.phone || '',
+                  registrationNumber: bd.registrationNumber || 'REG-SYNCED',
+                  consultationDurationMinutes: 15,
+                  isAcceptingPatients: bd.status !== 'Off Duty',
+                  status: bd.status || 'Available',
+                  hospitalId: bd.hospitalId || activeHospId,
+                  createdAt: new Date().toISOString().slice(0, 10),
+                });
+              }
+            });
+            return next;
+          });
+        }
+      }
+
+      const [hospRes, setRes] = await Promise.all([
             api.apiGetCurrentHospital().catch(() => null),
             api.apiGetHospitalSettings(activeHospId).catch(() => null),
           ]);
@@ -381,6 +427,17 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [currentUser]);
 
+  // Ensure every hospital business starts with all default Hospital Departments pre-populated
+  // (non-destructive: preserves existing departments, edits, Scope & Descriptions, and active/inactive statuses)
+  useEffect(() => {
+    if (!currentUser || currentUser.role === 'Super Admin') return;
+    const activeHospId = currentUser.hospitalId || 'HOSP-001';
+    setDepartments((prev) => {
+      const { merged, added } = mergeMissingDefaultDepartments(prev, activeHospId);
+      return added.length > 0 ? merged : prev;
+    });
+  }, [currentUser?.id, currentUser?.hospitalId, currentUser?.role]);
+
   // Sync with PHP Backend (strictly scoped to current hospital)
   const syncWithBackend = async () => {
     if (!currentUser || currentUser.role === 'Super Admin') return;
@@ -415,7 +472,7 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         ]);
       }
 
-      const dRes = await api.apiGetDepartments();
+      const dRes = await api.apiGetDepartments(activeHospId);
       if (dRes && dRes.success && Array.isArray(dRes.departments) && dRes.departments.length > 0) {
         const tenantDepts: Department[] = dRes.departments
           .filter((d: any) => (d.hospital_id ? d.hospital_id === activeHospId : activeHospId === 'HOSP-001'))
@@ -425,7 +482,7 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             name: d.name,
             description: d.description || '',
             headDoctorName: d.head_doctor_name || '',
-            isActive: Boolean(d.is_active),
+            isActive: Boolean(Number(d.is_active ?? 1)),
             hospitalId: d.hospital_id || activeHospId,
             createdAt: d.created_at || new Date().toISOString(),
             updatedAt: d.updated_at || new Date().toISOString(),
@@ -434,6 +491,47 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ...prev.filter((item) => (item.hospitalId || 'HOSP-001') !== activeHospId),
           ...tenantDepts,
         ]);
+      }
+
+      const docRes = await api.apiGetDoctors(activeHospId);
+      if (docRes && docRes.success && Array.isArray(docRes.doctors) && docRes.doctors.length > 0) {
+        const backendDocs = docRes.doctors.filter((d: any) =>
+          d.hospitalId ? d.hospitalId === activeHospId : activeHospId === 'HOSP-001'
+        );
+        if (backendDocs.length > 0) {
+          setDoctorProfiles((prev) => {
+            const next = [...prev];
+            backendDocs.forEach((bd: any) => {
+              const bdName = String(bd.name || '').trim().toLowerCase();
+              const bdCode = String(bd.doctorCode || `DOC-${bd.id}`).trim().toLowerCase();
+              const exists = next.some(
+                (dp) =>
+                  belongsToHospital(dp.hospitalId) &&
+                  (dp.name.trim().toLowerCase() === bdName ||
+                    dp.doctorCode.trim().toLowerCase() === bdCode)
+              );
+              if (!exists && bd.name) {
+                next.push({
+                  id: `doc-${bd.id || Date.now()}`,
+                  userId: String(bd.userId || bd.id || bdCode),
+                  doctorCode: bd.doctorCode || `DOC-${bd.id}`,
+                  name: bd.name,
+                  specialization: bd.specialization || 'Consultant Physician',
+                  department: bd.department || 'General Medicine',
+                  room: bd.room || 'Room 101',
+                  phone: bd.phone || '',
+                  registrationNumber: bd.registrationNumber || 'REG-SYNCED',
+                  consultationDurationMinutes: 15,
+                  isAcceptingPatients: bd.status !== 'Off Duty',
+                  status: bd.status || 'Available',
+                  hospitalId: bd.hospitalId || activeHospId,
+                  createdAt: new Date().toISOString().slice(0, 10),
+                });
+              }
+            });
+            return next;
+          });
+        }
       }
 
       const [hospRes, setRes] = await Promise.all([
@@ -467,18 +565,43 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   // 1. Departments operations
+  const seedDefaultDepartmentsForHospital = (hospitalId: string) => {
+    if (!hospitalId) return;
+    setDepartments((prev) => {
+      const hasAny = prev.some((d) =>
+        d.hospitalId ? d.hospitalId === hospitalId : hospitalId === 'HOSP-001'
+      );
+      if (!hasAny) {
+        return [...prev, ...buildDefaultDepartmentsForHospital(hospitalId)];
+      }
+      const { merged, added } = mergeMissingDefaultDepartments(prev, hospitalId);
+      return added.length > 0 ? merged : prev;
+    });
+    api.apiSeedDefaultDepartments(hospitalId).catch(() => {});
+  };
+
   const addDepartment = (dept: Omit<Department, 'id' | 'createdAt' | 'updatedAt'>): Department => {
     const currentHospitalId = currentUser?.hospitalId || 'HOSP-001';
+    const tempId = `dept-${Date.now()}`;
     const newDept: Department = {
       ...dept,
       hospitalId: dept.hospitalId || currentHospitalId,
-      id: `dept-${Date.now()}`,
+      id: tempId,
       createdAt: new Date().toISOString().slice(0, 10),
       updatedAt: new Date().toISOString().slice(0, 10),
     };
     setDepartments((prev) => [...prev, newDept]);
     addAuditLog('Department Created', `Created department ${newDept.name} (${newDept.code})`);
-    api.apiCreateDepartment(newDept).catch(() => {});
+    api
+      .apiCreateDepartment(newDept)
+      .then((res) => {
+        if (res && res.success && res.id) {
+          setDepartments((prev) =>
+            prev.map((d) => (d.id === tempId ? { ...d, id: String(res.id) } : d))
+          );
+        }
+      })
+      .catch(() => {});
     return newDept;
   };
 
@@ -488,6 +611,8 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateDepartment = (id: string, updates: Partial<Department>) => {
+    const existingDept = departments.find((d) => d.id === id && belongsToHospital(d.hospitalId));
+    const currentHospitalId = existingDept?.hospitalId || currentUser?.hospitalId || 'HOSP-001';
     setDepartments((prev) =>
       prev.map((d) =>
         d.id === id && belongsToHospital(d.hospitalId)
@@ -495,8 +620,33 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           : d
       )
     );
-    addAuditLog('Department Updated', `Updated department settings for ID: ${id}`);
-    api.apiUpdateDepartment({ id, ...updates }).catch(() => {});
+    if (existingDept && updates.name && updates.name.trim() && updates.name.trim() !== existingDept.name) {
+      const oldName = existingDept.name.trim().toLowerCase();
+      const newName = updates.name.trim();
+      setDoctorProfiles((prev) =>
+        prev.map((dp) =>
+          belongsToHospital(dp.hospitalId) && dp.department.trim().toLowerCase() === oldName
+            ? { ...dp, department: newName }
+            : dp
+        )
+      );
+      setStaffProfiles((prev) =>
+        prev.map((sp) =>
+          belongsToHospital(sp.hospitalId) && sp.departmentName.trim().toLowerCase() === oldName
+            ? { ...sp, departmentName: newName }
+            : sp
+        )
+      );
+    }
+    addAuditLog('Department Updated', `Updated department settings for ${existingDept?.name || id}`);
+    api
+      .apiUpdateDepartment({
+        id,
+        hospitalId: currentHospitalId,
+        previousCode: existingDept?.code,
+        ...updates,
+      })
+      .catch(() => {});
   };
 
   const toggleDepartmentStatus = (id: string) => {
@@ -927,6 +1077,7 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         addDepartment,
         updateDepartment,
         toggleDepartmentStatus,
+        seedDefaultDepartmentsForHospital,
         categories,
         services: scopedServices,
         addService,

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../store/authContext';
 import { useEMR } from '../../store/emrContext';
+import { useAdmin } from '../../store/adminContext';
 import { UserRole, getRoleDisplayLabel } from '../../types/auth';
 import * as api from '../../services/api';
 import {
@@ -42,6 +43,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
 }) => {
   const { addUser, currentUser } = useAuth();
   const { addAuditLog, addNotification } = useEMR();
+  const { departments } = useAdmin();
 
   const resolvedInitialRole: UserRole = ALLOWED_STAFF_ROLES.includes(defaultRole)
     ? defaultRole
@@ -360,10 +362,16 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({
                   <label className="font-semibold text-slate-700 block mb-1">Department</label>
                   <input
                     type="text"
+                    list="add-user-department-suggestions"
                     value={department}
                     onChange={(e) => setDepartment(e.target.value)}
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded outline-none focus:border-blue-600"
                   />
+                  <datalist id="add-user-department-suggestions">
+                    {departments.map((d) => (
+                      <option key={d.id} value={d.name} />
+                    ))}
+                  </datalist>
                 </div>
               </div>
             </div>

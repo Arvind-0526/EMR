@@ -22,11 +22,13 @@ import {
 import { DoctorProfile } from '../../types/admin';
 import { PasswordStrengthMeter, evaluatePasswordStrength } from './PasswordStrengthMeter';
 import { SearchableSelect } from '../common/SearchableSelect';
+import { DEPARTMENTS_LIST } from '../../data/doctors';
+import { departmentsMatch, normalizeDepartmentName } from '../../utils/departmentRouting';
 
 export const DoctorsManagementView: React.FC = () => {
   const { doctorProfiles, addDoctorProfile, updateDoctorProfile, departments, services } = useAdmin();
-  const { doctors, addDoctor } = useEMR();
-  const { users, addUser } = useAuth();
+  const { doctors, addDoctor, updateDoctor } = useEMR();
+  const { users, addUser, updateUser } = useAuth();
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedDept, setSelectedDept] = useState('ALL');
@@ -55,7 +57,96 @@ export const DoctorsManagementView: React.FC = () => {
   // Consultation services for fee linking
   const consultationServices = services.filter((s) => s.categoryCode === 'consultation');
 
-  const filteredDoctors = doctorProfiles.filter((doc) => {
+  // Merged department options: active hospital departments first, plus any existing doctor/standard departments (deduplicated by canonical name)
+  const departmentOptions = React.useMemo(() => {
+    const seen = new Set<string>();
+    const opts: { value: string; label: string }[] = [];
+    const inactiveCanon = new Set(
+      departments
+        .filter((d) => !d.isActive)
+        .map((d) => normalizeDepartmentName(d.name))
+    );
+    const addOpt = (rawName?: string, suffix = '') => {
+      const trimmed = (rawName || '').trim();
+      if (!trimmed) return;
+      const canon = normalizeDepartmentName(trimmed);
+      if (seen.has(canon)) return;
+      seen.add(canon);
+      opts.push({ value: trimmed, label: suffix ? `${trimmed} ${suffix}` : trimmed });
+    };
+    departments.filter((d) => d.isActive).forEach((d) => addOpt(d.name));
+    if (departments.length === 0) {
+      DEPARTMENTS_LIST.forEach((d) => addOpt(d));
+    }
+    doctorProfiles.forEach((d) => {
+      if (!inactiveCanon.has(normalizeDepartmentName(d.department))) addOpt(d.department);
+    });
+    doctors.forEach((d) => {
+      if (!inactiveCanon.has(normalizeDepartmentName(d.department))) addOpt(d.department);
+    });
+    if (department) {
+      const isInact = inactiveCanon.has(normalizeDepartmentName(department));
+      addOpt(department, isInact ? '(Inactive)' : '');
+    }
+    return opts;
+  }, [departments, doctorProfiles, doctors, department]);
+
+  // Unified doctor list: starts from doctorProfiles and includes any doctors from EMRContext/users not yet in doctorProfiles
+  const displayDoctorProfiles = React.useMemo(() => {
+    const list: DoctorProfile[] = [...doctorProfiles];
+    const hasDoc = (nameStr: string, codeStr?: string) =>
+      list.some(
+        (dp) =>
+          dp.name.trim().toLowerCase() === nameStr.trim().toLowerCase() ||
+          (codeStr && dp.doctorCode.trim().toLowerCase() === codeStr.trim().toLowerCase())
+      );
+
+    doctors.forEach((d, idx) => {
+      if (!d.name || hasDoc(d.name, d.id)) return;
+      list.push({
+        id: d.id || `emr-doc-${idx}`,
+        userId: d.id,
+        doctorCode: d.id.replace(/^HOSP-\d+-/, '') || `DOC-${idx + 1}`,
+        name: d.name,
+        specialization: d.specialization || 'Consultant Physician',
+        department: d.department || departments[0]?.name || 'General Medicine',
+        room: d.room || 'Room 101',
+        phone: d.phone || '',
+        registrationNumber: 'SYNCED',
+        consultationDurationMinutes: 15,
+        isAcceptingPatients: d.status !== 'Off Duty',
+        status: d.status || 'Available',
+        hospitalId: d.hospitalId,
+        createdAt: new Date().toISOString().slice(0, 10),
+      });
+    });
+
+    users
+      .filter((u) => u.role === 'Doctor')
+      .forEach((u, idx) => {
+        if (!u.name || hasDoc(u.name)) return;
+        list.push({
+          id: `usr-doc-${u.id || idx}`,
+          userId: u.id,
+          doctorCode: u.employeeId || `DOC-${list.length + 1}`,
+          name: u.name,
+          specialization: u.specialization || 'Consultant Physician',
+          department: u.department || departments[0]?.name || 'General Medicine',
+          room: u.room || 'Room 101',
+          phone: u.phone || '',
+          registrationNumber: u.licenseNumber || 'SYNCED',
+          consultationDurationMinutes: 15,
+          isAcceptingPatients: u.status === 'ACTIVE',
+          status: u.status === 'ACTIVE' ? 'Available' : 'Off Duty',
+          hospitalId: u.hospitalId,
+          createdAt: u.createdAt || new Date().toISOString().slice(0, 10),
+        });
+      });
+
+    return list;
+  }, [doctorProfiles, doctors, users, departments]);
+
+  const filteredDoctors = displayDoctorProfiles.filter((doc) => {
     const term = searchTerm.toLowerCase();
     const matchesSearch =
       doc.name.toLowerCase().includes(term) ||
@@ -63,7 +154,7 @@ export const DoctorsManagementView: React.FC = () => {
       doc.department.toLowerCase().includes(term) ||
       doc.registrationNumber.toLowerCase().includes(term);
 
-    const matchesDept = selectedDept === 'ALL' || doc.department === selectedDept;
+    const matchesDept = selectedDept === 'ALL' || departmentsMatch(doc.department, selectedDept);
     return matchesSearch && matchesDept;
   });
 
@@ -107,9 +198,9 @@ export const DoctorsManagementView: React.FC = () => {
     if (!name.trim() || !specialization.trim() || !regNumber.trim()) return;
 
     if (editingDoctor) {
-      updateDoctorProfile(editingDoctor.id, {
+      const updatedFields = {
         name: name.trim(),
-        department,
+        department: department.trim(),
         specialization: specialization.trim(),
         registrationNumber: regNumber.trim(),
         room: room.trim(),
@@ -117,7 +208,36 @@ export const DoctorsManagementView: React.FC = () => {
         consultationDurationMinutes: Number(durationMinutes),
         isAcceptingPatients,
         consultationServiceId,
+      };
+      const existsInProfiles = doctorProfiles.some((dp) => dp.id === editingDoctor.id);
+      if (existsInProfiles) {
+        updateDoctorProfile(editingDoctor.id, updatedFields);
+      } else {
+        addDoctorProfile({
+          userId: editingDoctor.userId,
+          doctorCode: editingDoctor.doctorCode,
+          ...updatedFields,
+          status: editingDoctor.status || 'Available',
+        });
+      }
+      updateDoctor(editingDoctor.doctorCode || editingDoctor.id, {
+        oldName: editingDoctor.name,
+        name: updatedFields.name,
+        department: updatedFields.department,
+        specialization: updatedFields.specialization,
+        room: updatedFields.room,
+        phone: updatedFields.phone,
+        status: isAcceptingPatients ? 'Available' : 'Off Duty',
       });
+      if (editingDoctor.userId) {
+        updateUser(editingDoctor.userId, {
+          name: updatedFields.name,
+          department: updatedFields.department,
+          specialization: updatedFields.specialization,
+          room: updatedFields.room,
+          phone: updatedFields.phone,
+        });
+      }
     } else {
       if (!username.trim()) {
         setFormError('Username is required for doctor login credentials.');
@@ -139,8 +259,11 @@ export const DoctorsManagementView: React.FC = () => {
         return;
       }
 
-      const docCode = `DOC-${String(doctorProfiles.length + 1).padStart(3, '0')}`;
+      const nextIndex = Math.max(doctorProfiles.length, doctors.length) + 1;
+      const docCode = `DOC-${String(nextIndex).padStart(3, '0')}`;
       const userLogin = username.trim().toLowerCase();
+      const canonicalDept =
+        departments.find((d) => departmentsMatch(d.name, department))?.name || department.trim();
 
       // 1. Create AppUser login for Doctor
       const userResult = await addUser({
@@ -149,7 +272,7 @@ export const DoctorsManagementView: React.FC = () => {
         email: `${userLogin}@hospital.org`,
         password,
         role: 'Doctor',
-        department,
+        department: canonicalDept,
         phone,
         specialization,
         room,
@@ -167,7 +290,7 @@ export const DoctorsManagementView: React.FC = () => {
         doctorCode: docCode,
         name: name.trim(),
         specialization: specialization.trim(),
-        department,
+        department: canonicalDept,
         room: room.trim(),
         phone: phone.trim(),
         registrationNumber: regNumber.trim(),
@@ -177,11 +300,11 @@ export const DoctorsManagementView: React.FC = () => {
         consultationServiceId,
       });
 
-      // 3. Sync to EMR Context DOCTORS list so Front Desk and Nurses see doctor immediately
+      // 3. Sync to EMR Context DOCTORS list so Front Desk, Departments, and Nurses see doctor immediately
       addDoctor({
         id: docCode,
         name: name.trim(),
-        department,
+        department: canonicalDept,
         specialization: specialization.trim(),
         room: room.trim(),
         phone: phone.trim(),
@@ -202,7 +325,7 @@ export const DoctorsManagementView: React.FC = () => {
             <Stethoscope className="w-5 h-5 text-indigo-600" />
             <span>Consultant Doctors & Physicians</span>
             <span className="text-xs px-2 py-0.5 rounded font-bold bg-slate-100 text-slate-700">
-              {doctorProfiles.length} Doctors
+              {displayDoctorProfiles.length} Doctors
             </span>
           </h1>
           <p className="text-xs text-slate-500 mt-1">
@@ -239,7 +362,7 @@ export const DoctorsManagementView: React.FC = () => {
             onChange={setSelectedDept}
             options={[
               { value: 'ALL', label: 'All Departments' },
-              ...departments.map((d) => ({ value: d.name, label: d.name })),
+              ...departmentOptions,
             ]}
             placeholder="Filter department..."
             className="w-44 px-2 py-1 bg-white border border-slate-200 rounded text-xs outline-none focus:border-blue-600"
@@ -390,7 +513,7 @@ export const DoctorsManagementView: React.FC = () => {
                   <SearchableSelect
                     value={department}
                     onChange={setDepartment}
-                    options={departments.map((d) => ({ value: d.name, label: d.name }))}
+                    options={departmentOptions}
                     placeholder="Select or type department..."
                     required
                     className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded outline-none focus:border-blue-600"
