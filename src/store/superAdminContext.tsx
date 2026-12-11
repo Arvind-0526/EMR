@@ -7,6 +7,7 @@ import {
 import { useAuth } from './authContext';
 import { useAdmin } from './adminContext';
 import * as api from '../services/api';
+import { DEFAULT_HOSPITAL_DEPARTMENTS } from '../data/defaultDepartments';
 
 interface ActionResult {
   success: boolean;
@@ -88,7 +89,7 @@ export const SuperAdminProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     deleteUsersForHospital,
     refreshUsersFromBackend,
   } = useAuth();
-  const { updateSettings } = useAdmin();
+  const { updateSettings, seedDefaultDepartmentsForHospital } = useAdmin();
 
   // Purge legacy v1 super admin cache keys on mount
   useEffect(() => {
@@ -339,7 +340,7 @@ export const SuperAdminProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       invoicePrefix: payload.invoicePrefix.trim(),
       consultationGracePeriodDays: Number(payload.consultationGracePeriodDays) || 7,
 
-      activeDepartmentsCount: 1,
+      activeDepartmentsCount: DEFAULT_HOSPITAL_DEPARTMENTS.length,
       activeStaffCount: 1,
       lastActive: 'Just provisioned',
     };
@@ -349,6 +350,9 @@ export const SuperAdminProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     try {
       localStorage.setItem(STORAGE_KEY_SUPER_HOSPITALS, JSON.stringify(nextHospitals));
     } catch (e) {}
+
+    // Pre-populate all standard Hospital Departments for the newly created business
+    seedDefaultDepartmentsForHospital(hospitalId);
 
     await addUser({
       id: `USR-${hospitalId}-ADM`,

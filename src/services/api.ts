@@ -220,13 +220,21 @@ export async function apiUpdatePatient(id: string, updates: any) {
 }
 
 // 4. Doctors
-export async function apiGetDoctors() {
-  return request('doctors.php');
+export async function apiGetDoctors(hospitalId?: string) {
+  const qs = hospitalId ? `?hospitalId=${encodeURIComponent(hospitalId)}` : '';
+  return request(`doctors.php${qs}`);
 }
 
 export async function apiAddDoctor(doctor: any) {
   return request('doctors.php', {
     method: 'POST',
+    body: JSON.stringify(doctor),
+  });
+}
+
+export async function apiUpdateDoctor(doctor: any) {
+  return request('doctors.php', {
+    method: 'PUT',
     body: JSON.stringify(doctor),
   });
 }
@@ -423,8 +431,16 @@ export async function apiLogLoginEvent(event: any) {
   });
 }
 
-export async function apiGetDepartments() {
-  return request('departments.php');
+export async function apiGetDepartments(hospitalId?: string) {
+  const qs = hospitalId ? `?hospitalId=${encodeURIComponent(hospitalId)}` : '';
+  return request(`departments.php${qs}`);
+}
+
+export async function apiSeedDefaultDepartments(hospitalId?: string) {
+  return request('departments.php?action=seed_defaults', {
+    method: 'POST',
+    body: JSON.stringify({ hospitalId }),
+  });
 }
 
 export async function apiCreateDepartment(dept: any) {
@@ -502,6 +518,7 @@ export async function apiSyncPharmacyInventory(payload: {
   uploadedBy: string;
   filename: string;
   snapshotDate: string;
+  syncMode?: 'snapshot' | 'merge';
   totalRecords: number;
   validRecords: number;
   warningRecords: number;

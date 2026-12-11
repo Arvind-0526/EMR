@@ -122,6 +122,7 @@ if ($method === 'POST') {
     $uploadedBy = trim($input['uploadedBy'] ?? '') ?: 'Business Admin';
     $filename = trim($input['filename'] ?? '') ?: 'pharmacy_stock.csv';
     $snapshotDate = trim($input['snapshotDate'] ?? '') ?: date('Y-m-d');
+    $syncMode = ($input['syncMode'] ?? 'snapshot') === 'merge' ? 'merge' : 'snapshot';
     $rows = $input['rows'] ?? [];
     $totalRecords = (int)($input['totalRecords'] ?? count($rows));
     $validRecords = (int)($input['validRecords'] ?? count($rows));
@@ -133,6 +134,14 @@ if ($method === 'POST') {
 
     $pdo->beginTransaction();
     try {
+        // In full daily snapshot mode, replace the hospital's existing stock snapshot atomically
+        // so stale/depleted batches from earlier days are not added onto the new CSV stock totals.
+        if ($syncMode === 'snapshot') {
+            $stmtClear = $pdo->prepare('DELETE FROM pharmacy_inventory WHERE hospital_id = :hospId');
+            $stmtClear->execute([':hospId' => $hospitalId]);
+        }
+
+        // Always overwrite available_stock with the exact CSV value (never increment/add).
         $stmtUpsert = $pdo->prepare('
             INSERT INTO pharmacy_inventory (
                 id, hospital_id, medicine_code, medicine_name, generic_name,

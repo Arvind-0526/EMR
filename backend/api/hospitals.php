@@ -21,10 +21,12 @@ if (file_exists(__DIR__ . '/config.php')) {
     require_once 'config.php';
 }
 require_once __DIR__ . '/session_helper.php';
+require_once __DIR__ . '/department_defaults.php';
 
 $pdo = getDbConnection();
 ensureSessionSchema($pdo);
 ensureHospitalSchema($pdo);
+ensureDepartmentsSchema($pdo);
 
 $method = $_SERVER['REQUEST_METHOD'];
 $action = $_GET['action'] ?? ($method === 'GET' ? 'list' : ($method === 'POST' ? 'provision' : ($method === 'DELETE' ? 'delete' : 'update')));
@@ -700,17 +702,20 @@ if ($method === 'POST' && $action === 'provision') {
             }
         }
 
+        // 5. Seed all default clinical departments for the newly provisioned hospital
+        $seededDeptCount = seedDefaultDepartmentsForHospital($pdo, $hospitalId);
+
         // Fetch freshly inserted hospital row inside transaction
         $sel = $pdo->prepare("SELECT * FROM hospital_instances WHERE id = :id LIMIT 1");
         $sel->execute([':id' => $hospitalId]);
         $createdRow = $sel->fetch();
-        $formattedHospital = formatHospitalRow($createdRow, 1, 1);
+        $formattedHospital = formatHospitalRow($createdRow, 1, max(1, $seededDeptCount));
 
-        // 5. Sync initial per-hospital operational settings inside the same atomic transaction
+        // 6. Sync initial per-hospital operational settings inside the same atomic transaction
         $actorName = (string)($session['user_name'] ?? 'Global Super Admin');
         syncHospitalSettingsRow($pdo, $formattedHospital, $actorName, true);
 
-        // 6. Persist Super Admin audit log inside the same atomic transaction
+        // 7. Persist Super Admin audit log inside the same atomic transaction
         $auditEntry = writeSuperAdminAudit(
             $pdo,
             $actorName,

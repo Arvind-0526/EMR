@@ -24,6 +24,7 @@ interface SmartAutocompleteProps {
   inputClassName?: string;
   autoFocus?: boolean;
   showAllOnFocus?: boolean;
+  onQueryChange?: (query: string) => void;
 }
 
 export const SmartAutocomplete: React.FC<SmartAutocompleteProps> = ({
@@ -41,6 +42,7 @@ export const SmartAutocomplete: React.FC<SmartAutocompleteProps> = ({
   inputClassName = '',
   autoFocus = false,
   showAllOnFocus = true,
+  onQueryChange,
 }) => {
   const [query, setQuery] = useState('');
   const [isOpen, setIsOpen] = useState(false);
@@ -129,11 +131,14 @@ export const SmartAutocomplete: React.FC<SmartAutocompleteProps> = ({
         onChange([...selectedValues, opt.value], opt);
       }
       setQuery('');
+      onQueryChange?.('');
       setHighlightedIndex(-1);
       // Keep input focused for fast multiple entry
       inputRef.current?.focus();
     } else {
-      setQuery(opt.label || opt.value);
+      const nextLabel = opt.label || opt.value;
+      setQuery(nextLabel);
+      onQueryChange?.(nextLabel);
       onChange(opt.value, opt);
       setIsOpen(false);
       setHighlightedIndex(-1);
@@ -150,6 +155,7 @@ export const SmartAutocomplete: React.FC<SmartAutocompleteProps> = ({
   const handleClearSingle = (e: React.MouseEvent) => {
     e.stopPropagation();
     setQuery('');
+    onQueryChange?.('');
     onChange('');
     inputRef.current?.focus();
   };
@@ -278,11 +284,13 @@ export const SmartAutocomplete: React.FC<SmartAutocompleteProps> = ({
             autoFocus={autoFocus}
             placeholder={multiple && selectedValues.length > 0 ? 'Add more...' : placeholder}
             onChange={(e) => {
-              setQuery(e.target.value);
+              const nextVal = e.target.value;
+              setQuery(nextVal);
+              onQueryChange?.(nextVal);
               setIsOpen(true);
               setHighlightedIndex(0);
               if (!multiple) {
-                onChange(e.target.value);
+                onChange(nextVal);
               }
             }}
             onFocus={() => {
