@@ -490,27 +490,55 @@ export const DoctorAssessmentSubTab: React.FC<DoctorAssessmentSubTabProps> = ({
             {labOrders.map((order, idx) => (
               <div
                 key={`${order.id || 'lab'}-${idx}`}
-                className="px-3 py-2 bg-slate-50/50 flex items-center justify-between gap-2 text-xs"
+                className="px-3 py-2 bg-slate-50/50 space-y-1.5 text-xs"
               >
-                <div className="min-w-0">
-                  <div className="font-semibold text-slate-900 truncate">{order.testName}</div>
-                  <div className="text-[11px] text-slate-500">
-                    {order.category} · Ordered {order.orderedAt}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-slate-900 truncate">{order.testName}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {order.category} · Ordered {order.orderedAt}
+                      {order.completedAt ? ` · Completed ${order.completedAt}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        order.status === 'Completed'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-teal-100 text-teal-800'
+                      }`}
+                    >
+                      {order.status === 'Completed' ? 'Completed · Report Ready' : order.status}
+                    </span>
+                    {order.status !== 'Completed' && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveLabOrder(order.id)}
+                        className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                        aria-label={`Remove ${order.testName}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-100 text-teal-800">
-                    {order.status}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveLabOrder(order.id)}
-                    className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
-                    aria-label={`Remove ${order.testName}`}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+                {order.results && order.results.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {order.results.map((r, rIdx) => (
+                      <span
+                        key={rIdx}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-mono border ${
+                          r.status && r.status !== 'Normal'
+                            ? 'bg-rose-50 text-rose-700 border-rose-200 font-bold'
+                            : 'bg-white text-slate-700 border-slate-200'
+                        }`}
+                      >
+                        {r.name}: {r.value} {r.unit}
+                        {r.status && r.status !== 'Normal' ? ` (${r.status})` : ''}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             ))}
           </div>

@@ -280,10 +280,15 @@ export async function apiGetPharmacyOrders() {
   return request('pharmacy.php');
 }
 
-export async function apiFulfillPharmacyOrder(patientId: string, status = 'Dispensed', dispensedBy = 'Pharmacist') {
+export async function apiFulfillPharmacyOrder(
+  patientId: string,
+  status = 'Dispensed',
+  dispensedBy = 'Pharmacist',
+  hospitalId?: string
+) {
   return request('pharmacy.php', {
     method: 'PUT',
-    body: JSON.stringify({ patientId, status, dispensedBy }),
+    body: JSON.stringify({ patientId, status, dispensedBy, hospitalId }),
   });
 }
 
@@ -292,12 +297,18 @@ export async function apiGetLabOrders() {
   return request('lab.php');
 }
 
-export async function apiCompleteLabOrder(orderId: string, results: any[], technicianNotes = '', technicianName = 'Lab Tech') {
+export async function apiCompleteLabOrder(
+  orderId: string,
+  results: any[],
+  technicianNotes = '',
+  technicianName = 'Lab Tech',
+  status: 'Sample Collected' | 'Processing' | 'Completed' = 'Completed'
+) {
   return request('lab.php', {
     method: 'PUT',
     body: JSON.stringify({
       orderId,
-      status: 'Completed',
+      status,
       results,
       technicianNotes,
       technicianName,
@@ -518,7 +529,7 @@ export async function apiSyncPharmacyInventory(payload: {
   uploadedBy: string;
   filename: string;
   snapshotDate: string;
-  syncMode?: 'snapshot' | 'merge';
+  syncMode?: 'snapshot' | 'merge' | 'add';
   totalRecords: number;
   validRecords: number;
   warningRecords: number;

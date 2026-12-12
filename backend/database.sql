@@ -345,6 +345,10 @@ CREATE TABLE IF NOT EXISTS `patients` (
   `address` TEXT NULL,
   `emergency_contact` VARCHAR(100) NULL,
   `status` VARCHAR(50) NOT NULL DEFAULT 'REGISTERED',
+  `visit_status` VARCHAR(50) NULL,
+  `pharmacy_status` VARCHAR(40) NOT NULL DEFAULT 'NONE',
+  `active_visit_id` VARCHAR(64) NULL,
+  `assigned_doctor_id` VARCHAR(64) NULL,
   `priority` ENUM('Normal', 'Priority', 'Urgent') DEFAULT 'Normal',
   `appointment_type` ENUM('Walk-in', 'Appointment', 'Emergency') DEFAULT 'Walk-in',
   `appointment_id` VARCHAR(64) NULL,
@@ -474,7 +478,31 @@ CREATE TABLE IF NOT EXISTS `prescriptions` (
   `instructions` TEXT NULL,
   `sort_order` INT NOT NULL DEFAULT 0,
   `status` ENUM('Draft', 'Pending', 'Preparing', 'Ready', 'Dispensed') DEFAULT 'Pending',
+  `is_locked` TINYINT(1) NOT NULL DEFAULT 0,
+  `stock_deducted` TINYINT(1) NOT NULL DEFAULT 0,
   `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (`patient_id`) REFERENCES `patients`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `pharmacy_orders` (
+  `id` VARCHAR(64) PRIMARY KEY,
+  `hospital_id` VARCHAR(50) NULL,
+  `patient_id` VARCHAR(50) NOT NULL,
+  `visit_id` VARCHAR(64) NOT NULL,
+  `consultation_id` INT NULL,
+  `doctor_id` VARCHAR(64) NULL,
+  `doctor_name` VARCHAR(150) NOT NULL DEFAULT '',
+  `items_json` JSON NOT NULL,
+  `pharmacy_note_json` JSON NULL,
+  `pharmacy_status` ENUM('PHARMACY_PENDING', 'PHARMACY_READY', 'DISPENSED') NOT NULL DEFAULT 'PHARMACY_PENDING',
+  `is_locked` TINYINT(1) NOT NULL DEFAULT 1,
+  `sent_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `dispensed_at` DATETIME NULL,
+  `dispensed_by` VARCHAR(150) NULL,
+  `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY `uniq_pharm_order_visit` (`patient_id`, `visit_id`),
+  INDEX `idx_pharm_order_status` (`pharmacy_status`),
+  INDEX `idx_pharm_order_patient` (`patient_id`),
   FOREIGN KEY (`patient_id`) REFERENCES `patients`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

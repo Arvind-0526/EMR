@@ -14,11 +14,32 @@ import {
   AlertCircle,
   FileText,
 } from 'lucide-react';
-import { buildPharmacyMedicineNote, formatUsd } from '../../utils/prescriptionPricingEngine';
+import { buildPharmacyMedicineNote, formatUsd, groupInventoryByMedicine } from '../../utils/prescriptionPricingEngine';
+import { getHospitalDateTimeParts } from '../../utils/timezone';
+import { Patient, PharmacyOrderStatus } from '../../types/emr';
+
+const resolveEffectivePharmacyStatus = (p: Patient): PharmacyOrderStatus => {
+  if (p.pharmacyStatus && p.pharmacyStatus !== 'NONE') return p.pharmacyStatus;
+  if (p.pharmacyOrder?.status && p.pharmacyOrder.status !== 'NONE') {
+    return p.pharmacyOrder.status;
+  }
+  if (p.consultation?.stockDeducted || p.status === 'COMPLETED' || p.status === 'CHECKED_OUT') {
+    return 'DISPENSED';
+  }
+  if (p.status === 'PHARMACY_READY') return 'PHARMACY_READY';
+  if (p.status === 'PHARMACY_PENDING') return 'PHARMACY_PENDING';
+  const hasRx =
+    (p.pharmacyOrder?.items && p.pharmacyOrder.items.length > 0) ||
+    (p.consultation?.prescriptions && p.consultation.prescriptions.length > 0);
+  if (hasRx) return 'PHARMACY_PENDING';
+  return 'NONE';
+};
 
 export const PharmacyView: React.FC = () => {
   const {
     patients,
+    pharmacyInventory,
+    hospitalTimezone,
     updatePharmacyStatus,
     setPrintDoc,
     setSelectedPatientId,
@@ -26,38 +47,97 @@ export const PharmacyView: React.FC = () => {
 
   const [filterTab, setFilterTab] = useState<'all' | 'pending' | 'ready' | 'dispensed'>('pending');
   const [stockQuery, setStockQuery] = useState('');
+  const [dispensingPatientId, setDispensingPatientId] = useState<string | null>(null);
+  const [dispenseError, setDispenseError] = useState<{ patientId: string; message: string } | null>(null);
 
-  // Collect all patients with prescriptions
+  const todayYmd = React.useMemo(
+    () => getHospitalDateTimeParts(Date.now(), hospitalTimezone).dateStr,
+    [hospitalTimezone]
+  );
+
+  const groupedInventory = React.useMemo(
+    () => groupInventoryByMedicine(pharmacyInventory, todayYmd),
+    [pharmacyInventory, todayYmd]
+  );
+
+  const matchedStockLookup = React.useMemo(() => {
+    const q = stockQuery.trim().toLowerCase();
+    if (!q) return null;
+    return (
+      groupedInventory.find(
+        (g) =>
+          g.medicineName.toLowerCase() === q ||
+          g.medicineCode.toLowerCase() === q ||
+          g.medicineName.toLowerCase().includes(q)
+      ) || null
+    );
+  }, [groupedInventory, stockQuery]);
+
+  const handleDispense = async (patientId: string) => {
+    if (dispensingPatientId === patientId) return;
+    setDispenseError(null);
+    setDispensingPatientId(patientId);
+    try {
+      const result = await updatePharmacyStatus(patientId, 'Dispensed');
+      if (!result.success) {
+        setDispenseError({
+          patientId,
+          message: result.error || 'Unable to dispense prescription.',
+        });
+      }
+    } finally {
+      setDispensingPatientId((curr) => (curr === patientId ? null : curr));
+    }
+  };
+
+  // Collect all patients with persisted pharmacy orders or prescriptions
   const patientsWithRx = patients.filter(
-    (p) => p.consultation?.prescriptions && p.consultation.prescriptions.length > 0
+    (p) =>
+      (p.pharmacyOrder?.items && p.pharmacyOrder.items.length > 0) ||
+      (p.consultation?.prescriptions && p.consultation.prescriptions.length > 0)
   );
 
   const pendingList = patientsWithRx.filter(
-    (p) => p.status === 'PHARMACY_PENDING' || p.status === 'IN_CONSULTATION' || p.status === 'LAB_ORDERED' || p.status === 'LAB_COMPLETED'
+    (p) => resolveEffectivePharmacyStatus(p) === 'PHARMACY_PENDING'
   );
 
-  const readyList = patientsWithRx.filter((p) => p.status === 'PHARMACY_READY');
+  const readyList = patientsWithRx.filter(
+    (p) => resolveEffectivePharmacyStatus(p) === 'PHARMACY_READY'
+  );
   const dispensedList = patientsWithRx.filter(
-    (p) => p.status === 'DISCHARGED' || p.status === 'COMPLETED' || p.status === 'FOLLOW_UP_SCHEDULED'
+    (p) => resolveEffectivePharmacyStatus(p) === 'DISPENSED'
   );
 
   const displayList =
     filterTab === 'pending'
       ? pendingList
       : filterTab === 'ready'
-      ? readyList
-      : filterTab === 'dispensed'
-      ? dispensedList
-      : patientsWithRx;
+        ? readyList
+        : filterTab === 'dispensed'
+          ? dispensedList
+          : patientsWithRx;
 
   const medicineOptions = React.useMemo(() => {
-    return MEDICINES_DATA.map((m) => ({
+    const seen = new Set<string>();
+    const invOptions = groupedInventory.map((g) => {
+      seen.add(g.medicineName.trim().toLowerCase());
+      return {
+        value: g.medicineName,
+        label: g.medicineName,
+        secondary: `${g.medicineCode} · ${g.totalAvailableStock} ${g.unitType}`,
+        category: g.category || 'Pharmacy Stock',
+      };
+    });
+    const catalogOptions = MEDICINES_DATA.filter(
+      (m) => !seen.has(m.name.trim().toLowerCase())
+    ).map((m) => ({
       value: m.name,
       label: m.name,
       secondary: `${m.defaultStrength} · ${m.defaultForm}`,
       category: m.category,
     }));
-  }, []);
+    return [...invOptions, ...catalogOptions];
+  }, [groupedInventory]);
 
   return (
     <div className="p-4 md:p-6 space-y-6 max-w-7xl mx-auto">
@@ -79,9 +159,8 @@ export const PharmacyView: React.FC = () => {
         <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-md">
           <button
             onClick={() => setFilterTab('pending')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors flex items-center gap-1.5 ${
-              filterTab === 'pending' ? 'bg-white text-purple-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
+            className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors flex items-center gap-1.5 ${filterTab === 'pending' ? 'bg-white text-purple-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
           >
             <span>Pending Orders</span>
             <span className="px-1.5 py-0.2 bg-purple-100 text-purple-800 rounded-full text-[10px]">
@@ -91,9 +170,8 @@ export const PharmacyView: React.FC = () => {
 
           <button
             onClick={() => setFilterTab('ready')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors flex items-center gap-1.5 ${
-              filterTab === 'ready' ? 'bg-white text-purple-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
+            className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors flex items-center gap-1.5 ${filterTab === 'ready' ? 'bg-white text-purple-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
           >
             <span>Ready for Pickup</span>
             <span className="px-1.5 py-0.2 bg-emerald-100 text-emerald-800 rounded-full text-[10px]">
@@ -103,9 +181,8 @@ export const PharmacyView: React.FC = () => {
 
           <button
             onClick={() => setFilterTab('dispensed')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors ${
-              filterTab === 'dispensed' ? 'bg-white text-purple-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
+            className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors ${filterTab === 'dispensed' ? 'bg-white text-purple-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
           >
             Dispensed Archive
           </button>
@@ -127,12 +204,46 @@ export const PharmacyView: React.FC = () => {
           helperText="Quickly verify drug availability and default dispensing units"
         />
         {stockQuery && (
-          <div className="mt-2 p-2 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded text-xs flex items-center justify-between">
-            <span>
-              <strong>{stockQuery}</strong> is in stock in Main Dispensary (Rack B-14, 250 units available).
-            </span>
-            <span className="font-bold text-emerald-700">IN STOCK</span>
-          </div>
+          matchedStockLookup ? (
+            <div
+              className={`mt-2 p-2 border rounded text-xs flex items-center justify-between ${
+                matchedStockLookup.totalAvailableStock <= 0
+                  ? 'bg-rose-50 text-rose-800 border-rose-200'
+                  : matchedStockLookup.totalAvailableStock <= 10
+                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                  : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              }`}
+            >
+              <span>
+                <strong>{matchedStockLookup.medicineName}</strong>{' '}
+                {matchedStockLookup.totalAvailableStock > 0
+                  ? `has ${matchedStockLookup.totalAvailableStock} ${matchedStockLookup.unitType} available in synced inventory.`
+                  : `is out of stock (0 ${matchedStockLookup.unitType} available).`}
+              </span>
+              <span
+                className={`font-bold ${
+                  matchedStockLookup.totalAvailableStock <= 0
+                    ? 'text-rose-700'
+                    : matchedStockLookup.totalAvailableStock <= 10
+                    ? 'text-amber-700'
+                    : 'text-emerald-700'
+                }`}
+              >
+                {matchedStockLookup.totalAvailableStock <= 0
+                  ? 'OUT OF STOCK'
+                  : matchedStockLookup.totalAvailableStock <= 10
+                  ? 'LOW STOCK'
+                  : 'IN STOCK'}
+              </span>
+            </div>
+          ) : (
+            <div className="mt-2 p-2 bg-slate-50 text-slate-700 border border-slate-200 rounded text-xs flex items-center justify-between">
+              <span>
+                <strong>{stockQuery}</strong> is in the EMR formulary (no synced inventory batch on file).
+              </span>
+              <span className="font-bold text-slate-600">FORMULARY</span>
+            </div>
+          )
         )}
       </div>
 
@@ -140,12 +251,18 @@ export const PharmacyView: React.FC = () => {
       <div className="space-y-4">
         {displayList.length > 0 ? (
           displayList.map((pat, idx) => {
-            const rxItems = pat.consultation?.prescriptions || [];
-            const isReady = pat.status === 'PHARMACY_READY';
-            const isDispensed =
+            const rxItems =
+              (pat.pharmacyOrder?.items && pat.pharmacyOrder.items.length > 0
+                ? pat.pharmacyOrder.items
+                : pat.consultation?.prescriptions) || [];
+            const effPharmStatus = resolveEffectivePharmacyStatus(pat);
+            const isReady = effPharmStatus === 'PHARMACY_READY';
+            const isDispensed = effPharmStatus === 'DISPENSED';
+            const isClinicallyDischarged =
+              pat.visitStatus === 'DISCHARGED' ||
+              pat.visitStatus === 'CLINICAL_COMPLETE' ||
               pat.status === 'DISCHARGED' ||
-              pat.status === 'COMPLETED' ||
-              pat.status === 'FOLLOW_UP_SCHEDULED';
+              pat.status === 'CLINICAL_COMPLETE';
             const pharmacyNote =
               pat.consultation?.pharmacyNote ||
               buildPharmacyMedicineNote({
@@ -184,16 +301,20 @@ export const PharmacyView: React.FC = () => {
                   </div>
 
                   <div className="flex items-center gap-2">
+                    {isClinicallyDischarged && !isDispensed && (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                        Doctor Discharged · Awaiting Dispense
+                      </span>
+                    )}
                     <span
-                      className={`text-xs font-bold px-2.5 py-1 rounded ${
-                        isDispensed
-                          ? 'bg-slate-100 text-slate-700'
-                          : isReady
+                      className={`text-xs font-bold px-2.5 py-1 rounded ${isDispensed
+                        ? 'bg-slate-100 text-slate-700'
+                        : isReady
                           ? 'bg-emerald-100 text-emerald-800'
                           : 'bg-purple-100 text-purple-800'
-                      }`}
+                        }`}
                     >
-                      {isDispensed ? 'DISPENSED' : isReady ? 'READY FOR COUNTER' : 'PENDING PACKAGING'}
+                      {isDispensed ? 'DISPENSED' : isReady ? 'READY FOR COUNTER' : 'PHARMACY PENDING'}
                     </span>
 
                     <button
@@ -305,6 +426,13 @@ export const PharmacyView: React.FC = () => {
                   </div>
                 )}
 
+                {dispenseError?.patientId === pat.id && (
+                  <div className="mb-3 p-2.5 bg-rose-50 border border-rose-200 rounded text-xs text-rose-800 font-medium flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span>{dispenseError.message}</span>
+                  </div>
+                )}
+
                 {/* Actions Footer */}
                 <div className="pt-3 border-t border-slate-200 flex items-center justify-between">
                   <div className="text-[11px] text-slate-500">
@@ -324,11 +452,12 @@ export const PharmacyView: React.FC = () => {
 
                     {isReady && !isDispensed && (
                       <button
-                        onClick={() => updatePharmacyStatus(pat.id, 'Dispensed')}
-                        className="px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded transition-colors shadow-xs flex items-center gap-1.5"
+                        onClick={() => handleDispense(pat.id)}
+                        disabled={dispensingPatientId === pat.id}
+                        className="px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed rounded transition-colors shadow-xs flex items-center gap-1.5"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Dispense to Patient</span>
+                        <span>{dispensingPatientId === pat.id ? 'Dispensing...' : 'Dispense to Patient'}</span>
                       </button>
                     )}
 

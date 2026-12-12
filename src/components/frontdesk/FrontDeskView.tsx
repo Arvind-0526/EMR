@@ -6,7 +6,42 @@ import { isAdminPortalRole } from '../../types/auth';
 import { SmartAutocomplete } from '../autocomplete/SmartAutocomplete';
 import { SYMPTOMS_DATA } from '../../data/symptoms';
 import { DEPARTMENTS_LIST } from '../../data/doctors';
-import { Gender, PriorityLevel, AppointmentType, Patient, Doctor } from '../../types/emr';
+import {
+  Gender,
+  PriorityLevel,
+  AppointmentType,
+  Patient,
+  Doctor,
+  PharmacyOrderStatus,
+} from '../../types/emr';
+
+const getEffectivePharmacyStatus = (p: Patient): PharmacyOrderStatus => {
+  if (p.pharmacyStatus && p.pharmacyStatus !== 'NONE') return p.pharmacyStatus;
+  if (p.pharmacyOrder?.status && p.pharmacyOrder.status !== 'NONE') {
+    return p.pharmacyOrder.status;
+  }
+  if (p.status === 'PHARMACY_PENDING') return 'PHARMACY_PENDING';
+  if (p.status === 'PHARMACY_READY') return 'PHARMACY_READY';
+  return 'NONE';
+};
+
+const isPatientCheckedOut = (p: Patient): boolean => {
+  const visitStatus = p.visitStatus || p.status;
+  const pharmStatus = getEffectivePharmacyStatus(p);
+  if (visitStatus === 'CHECKED_OUT' || p.status === 'CHECKED_OUT') return true;
+  if (pharmStatus === 'PHARMACY_PENDING' || pharmStatus === 'PHARMACY_READY') {
+    return false;
+  }
+  if (pharmStatus === 'DISPENSED') {
+    return p.status === 'COMPLETED';
+  }
+  return (
+    visitStatus === 'DISCHARGED' ||
+    visitStatus === 'CLINICAL_COMPLETE' ||
+    p.status === 'DISCHARGED' ||
+    p.status === 'COMPLETED'
+  );
+};
 import {
   departmentsMatch,
   matchComplaintToDepartmentsAndDoctors,
@@ -392,7 +427,7 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
   const activeCountByDoctor = useMemo(() => {
     const map: Record<string, number> = {};
     patients.forEach((p) => {
-      if (p.status !== 'DISCHARGED' && p.status !== 'COMPLETED') {
+      if (!isPatientCheckedOut(p)) {
         map[p.doctor] = (map[p.doctor] || 0) + 1;
       }
     });
@@ -682,14 +717,10 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
     resetIntakeForm();
   };
 
-  // Real-time KPI counts (same calculations as original FrontDeskView)
+  // Real-time KPI counts (decoupled pharmacy_status from visit_status)
   const totalCount = patients.length;
-  const inCount = patients.filter(
-    (p) => p.status !== 'DISCHARGED' && p.status !== 'COMPLETED'
-  ).length;
-  const outCount = patients.filter(
-    (p) => p.status === 'DISCHARGED' || p.status === 'COMPLETED'
-  ).length;
+  const inCount = patients.filter((p) => !isPatientCheckedOut(p)).length;
+  const outCount = patients.filter((p) => isPatientCheckedOut(p)).length;
   const walkInCount = patients.filter((p) => p.appointmentType === 'Walk-in').length;
   const appointmentCount = appointments.length > 0
     ? appointments.length
@@ -713,9 +744,9 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
     let list = [...patients];
 
     if (queueFilter === 'IN') {
-      list = list.filter((p) => p.status !== 'DISCHARGED' && p.status !== 'COMPLETED');
+      list = list.filter((p) => !isPatientCheckedOut(p));
     } else if (queueFilter === 'OUT') {
-      list = list.filter((p) => p.status === 'DISCHARGED' || p.status === 'COMPLETED');
+      list = list.filter((p) => isPatientCheckedOut(p));
     } else if (queueFilter === 'WALKIN') {
       list = list.filter((p) => p.appointmentType === 'Walk-in');
     } else if (queueFilter === 'APPOINTMENT') {
@@ -748,10 +779,42 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
     setQueueFilter((prev) => (prev === targetFilter ? 'ALL' : targetFilter));
   };
 
-  // Status badge helper for readable queue cards
-  const getStatusDisplay = (status: Patient['status']) => {
-    switch (status) {
+  // Status badge helper for readable queue cards (decoupled pharmacy & visit states)
+  const getStatusDisplay = (pat: Patient) => {
+    const pharmStatus = getEffectivePharmacyStatus(pat);
+    const visitStatus = pat.visitStatus || pat.status;
+
+    if (visitStatus === 'CHECKED_OUT' || pat.status === 'CHECKED_OUT') {
+      return {
+        label: 'Checked Out',
+        cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+      };
+    }
+
+    if (pharmStatus === 'PHARMACY_PENDING') {
+      return {
+        label: 'PHARMACY PENDING',
+        cls: 'bg-purple-50 text-purple-700 border-purple-200',
+      };
+    }
+
+    if (pharmStatus === 'PHARMACY_READY') {
+      return {
+        label: 'PHARMACY READY',
+        cls: 'bg-purple-50 text-purple-700 border-purple-200',
+      };
+    }
+
+    if (pharmStatus === 'DISPENSED' && pat.status !== 'COMPLETED') {
+      return {
+        label: 'Dispensed · Ready Check-Out',
+        cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+      };
+    }
+
+    switch (visitStatus) {
       case 'DISCHARGED':
+      case 'CLINICAL_COMPLETE':
       case 'COMPLETED':
         return {
           label: 'Checked Out',
@@ -761,6 +824,11 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
         return {
           label: 'In Consult',
           cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+        };
+      case 'REFERRED_WAITING':
+        return {
+          label: 'Referred Waiting',
+          cls: 'bg-purple-50 text-purple-700 border-purple-200',
         };
       case 'WAITING_FOR_DOCTOR':
         return {
@@ -778,22 +846,28 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
           label: 'Waiting',
           cls: 'bg-amber-50 text-amber-700 border-amber-200',
         };
+      case 'IN_LAB':
       case 'LAB_ORDERED':
       case 'LAB_PROCESSING':
+        return {
+          label: 'In Lab',
+          cls: 'bg-teal-50 text-teal-700 border-teal-200',
+        };
+      case 'LAB_REPORT_READY':
       case 'LAB_COMPLETED':
         return {
-          label: status.replace(/_/g, ' '),
-          cls: 'bg-teal-50 text-teal-700 border-teal-200',
+          label: 'Lab Report Ready',
+          cls: 'bg-amber-50 text-amber-800 border-amber-200',
         };
       case 'PHARMACY_PENDING':
       case 'PHARMACY_READY':
         return {
-          label: status.replace(/_/g, ' '),
+          label: visitStatus.replace(/_/g, ' '),
           cls: 'bg-purple-50 text-purple-700 border-purple-200',
         };
       default:
         return {
-          label: status.replace(/_/g, ' '),
+          label: visitStatus.replace(/_/g, ' '),
           cls: 'bg-slate-100 text-slate-700 border-slate-200',
         };
     }
@@ -1916,9 +1990,12 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
           <div className="divide-y divide-slate-100 max-h-[640px] overflow-y-auto">
             {filteredQueue.length > 0 ? (
               filteredQueue.map((pat, patIdx) => {
-                const isCheckedOut =
-                  pat.status === 'DISCHARGED' || pat.status === 'COMPLETED';
-                const statusInfo = getStatusDisplay(pat.status);
+                const effPharmStatus = getEffectivePharmacyStatus(pat);
+                const isAwaitingPharmacy =
+                  effPharmStatus === 'PHARMACY_PENDING' ||
+                  effPharmStatus === 'PHARMACY_READY';
+                const isCheckedOut = isPatientCheckedOut(pat);
+                const statusInfo = getStatusDisplay(pat);
                 const room = getDoctorRoom(pat.doctor);
                 const vitalsText = formatVitalsSnippet(pat);
                 const genderShort = pat.gender ? pat.gender.charAt(0).toUpperCase() : '';
@@ -2072,11 +2149,16 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
                               <>
                                 <button
                                   type="button"
+                                  disabled={isAwaitingPharmacy}
                                   onClick={() => checkOutPatient(pat.id)}
-                                  className="px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-emerald-700 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                                  title="Mark Patient Checked Out"
+                                  className="px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-emerald-700 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-200 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                                  title={
+                                    isAwaitingPharmacy
+                                      ? 'Check-Out blocked until Pharmacy marks order DISPENSED'
+                                      : 'Mark Patient Checked Out'
+                                  }
                                 >
-                                  Check-Out
+                                  {isAwaitingPharmacy ? 'Pending Pharmacy' : 'Check-Out'}
                                 </button>
                                 <button
                                   type="button"
@@ -2098,12 +2180,19 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={isAwaitingPharmacy}
                                   onClick={() => checkOutPatient(pat.id)}
-                                  className="px-3 py-1 text-xs font-semibold text-blue-700 bg-blue-50/70 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                                  title="Mark Patient Checked Out (Departure)"
+                                  className="px-3 py-1 text-xs font-semibold text-blue-700 bg-blue-50/70 hover:bg-blue-100 border border-blue-200 disabled:bg-purple-50 disabled:text-purple-700 disabled:border-purple-200 disabled:cursor-not-allowed rounded-lg transition-colors inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                                  title={
+                                    isAwaitingPharmacy
+                                      ? 'Awaiting Pharmacy dispense before Check-Out'
+                                      : 'Mark Patient Checked Out (Departure)'
+                                  }
                                 >
-                                  <span>Check-Out</span>
-                                  <ArrowRight className="w-3 h-3" />
+                                  <span>
+                                    {isAwaitingPharmacy ? 'Awaiting Pharmacy' : 'Check-Out'}
+                                  </span>
+                                  {!isAwaitingPharmacy && <ArrowRight className="w-3 h-3" />}
                                 </button>
                               </>
                             )}

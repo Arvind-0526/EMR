@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import {
   Patient,
   PatientEncounter,
@@ -41,6 +41,7 @@ import {
   mapAppointmentStatusToPatientStatus,
   mapPatientStatusToAppointmentStatus,
 } from './appointmentSync';
+import { deductInventoryForPrescription } from '../utils/prescriptionPricingEngine';
 
 interface EMRContextType {
   patients: Patient[];
@@ -123,7 +124,7 @@ interface EMRContextType {
     filename: string;
     uploadedBy: string;
     snapshotDate: string;
-    syncMode?: 'snapshot' | 'merge';
+    syncMode?: 'snapshot' | 'merge' | 'add';
     totalRecords: number;
     validRecords: number;
     warningRecords: number;
@@ -137,7 +138,10 @@ interface EMRContextType {
   deleteDoctorRxFavorite: (favoriteId: string, doctorId?: string) => void;
   startNewConsultationVisit: (patientId: string, options?: { reason?: string; doctor?: string }) => void;
   getPatientEncounters: (patientId: string) => PatientEncounter[];
-  updatePharmacyStatus: (patientId: string, status: 'Preparing' | 'Ready' | 'Dispensed') => void;
+  updatePharmacyStatus: (
+    patientId: string,
+    status: 'Preparing' | 'Ready' | 'Dispensed'
+  ) => Promise<{ success: boolean; error?: string }>;
   updateLabOrder: (patientId: string, labOrderId: string, status: 'Sample Collected' | 'Processing' | 'Completed', results?: any[]) => void;
   schedulePatientFollowUp: (patientId: string, followUp: FollowUpDetails) => void;
   dischargePatientSummary: (patientId: string, discharge: DischargeDetails) => void;
@@ -416,7 +420,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
         }
       })
-      .catch(() => {});
+      .catch(() => { });
   }, [currentHospitalId]);
 
   const scopedPharmacyInventory = allPharmacyInventory.filter((item) =>
@@ -430,7 +434,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     filename: string;
     uploadedBy: string;
     snapshotDate: string;
-    syncMode?: 'snapshot' | 'merge';
+    syncMode?: 'snapshot' | 'merge' | 'add';
     totalRecords: number;
     validRecords: number;
     warningRecords: number;
@@ -438,7 +442,8 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }): Promise<{ success: boolean; syncedCount: number; logId?: string }> => {
     const nowIso = new Date().toISOString();
     const localLogId = `INVLOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-    const syncMode = params.syncMode === 'merge' ? 'merge' : 'snapshot';
+    const syncMode: 'snapshot' | 'merge' | 'add' =
+      params.syncMode === 'add' ? 'add' : params.syncMode === 'merge' ? 'merge' : 'snapshot';
 
     setAllPharmacyInventory((prev) => {
       if (syncMode === 'snapshot') {
@@ -467,7 +472,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return [...otherHospitalItems, ...snapshotItems];
       }
 
-      // Partial/batch merge: overwrite matching (medicineCode + batchNumber) with exact CSV stock
+      // Partial/batch merge ('merge' overwrites exact CSV stock; 'add' increments existing batch stock)
       const next = [...prev];
       const indexByKey = new Map<string, number>();
       next.forEach((item, idx) => {
@@ -479,14 +484,19 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       params.rows.forEach((row) => {
         const key = `${row.medicineCode.trim().toUpperCase()}||${row.batchNumber.trim().toUpperCase()}`;
         const existingIdx = indexByKey.get(key);
+        const incomingStock = Math.max(0, Number(row.availableStock) || 0);
+        const nextStock =
+          syncMode === 'add' && existingIdx !== undefined
+            ? next[existingIdx].availableStock + incomingStock
+            : incomingStock;
         const record: PharmacyInventoryItem = {
           ...row,
+          availableStock: nextStock,
           id:
             existingIdx !== undefined
               ? next[existingIdx].id
               : `INV-${currentHospitalId}-${row.medicineCode.trim()}-${row.batchNumber.trim()}`,
           hospitalId: currentHospitalId,
-          availableStock: Number(row.availableStock),
           updatedAt: nowIso,
         };
         if (existingIdx !== undefined) {
@@ -574,7 +584,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
         }
       })
-      .catch(() => {});
+      .catch(() => { });
   }, [effectiveUser?.id, currentUser?.id, currentHospitalId]);
 
   const loadDoctorRxFavorites = (doctorId: string): DoctorPrescriptionFavorite[] => {
@@ -611,13 +621,13 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return [record, ...prev];
     });
 
-    api.apiSaveDoctorRxFavorite(record).catch(() => {});
+    api.apiSaveDoctorRxFavorite(record).catch(() => { });
     return record;
   };
 
   const deleteDoctorRxFavorite = (favoriteId: string, doctorId?: string) => {
     setDoctorRxFavorites((prev) => prev.filter((f) => f.id !== favoriteId));
-    api.apiDeleteDoctorRxFavorite(favoriteId, doctorId).catch(() => {});
+    api.apiDeleteDoctorRxFavorite(favoriteId, doctorId).catch(() => { });
   };
 
   const [appointments, setAppointments] = useState<AppointmentRecord[]>(() => {
@@ -754,6 +764,19 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }));
           setAuditLogs((prev) => deduplicateById([...normalizedLogs, ...prev]));
         }
+        const invRes = await api.apiGetPharmacyInventory(currentHospitalId);
+        if (invRes && invRes.success && Array.isArray(invRes.inventory)) {
+          setAllPharmacyInventory((prev) => {
+            const otherHosp = prev.filter((item) => !belongsToHospital(item.hospitalId));
+            return deduplicateById([
+              ...otherHosp,
+              ...invRes.inventory.map((it: any) => ({
+                ...it,
+                hospitalId: it.hospitalId || currentHospitalId,
+              })),
+            ]);
+          });
+        }
       } else {
         setBackendStatus('offline');
       }
@@ -801,6 +824,11 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (e.key === STORAGE_KEY_LOGS && e.newValue) {
         try {
           setAuditLogs(deduplicateById(JSON.parse(e.newValue)));
+        } catch (err) { }
+      }
+      if (e.key === STORAGE_KEY_PHARMACY_INVENTORY && e.newValue) {
+        try {
+          setAllPharmacyInventory(deduplicateById(JSON.parse(e.newValue)));
         } catch (err) { }
       }
       if (e.key?.startsWith('pulse_emr_admin_v5_settings_')) {
@@ -1788,8 +1816,28 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
-  // Check out patient (departure tracking)
+  // Check out patient (departure tracking — blocked while pharmacy order is still pending)
   const checkOutPatient = (patientId: string) => {
+    const target = patients.find((p) => p.id === patientId && belongsToHospital(p.hospitalId));
+    if (!target) return;
+    const effPharm =
+      target.pharmacyStatus && target.pharmacyStatus !== 'NONE'
+        ? target.pharmacyStatus
+        : target.status === 'PHARMACY_PENDING'
+        ? 'PHARMACY_PENDING'
+        : target.status === 'PHARMACY_READY'
+        ? 'PHARMACY_READY'
+        : 'NONE';
+    if (effPharm === 'PHARMACY_PENDING' || effPharm === 'PHARMACY_READY') {
+      addNotification(
+        'Check-Out Blocked',
+        `${target.name} still has a ${effPharm.replace(/_/g, ' ')} pharmacy order. Dispense medications in Pharmacy before Check-Out.`,
+        'warning',
+        target.id
+      );
+      return;
+    }
+
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     setPatients((prev) =>
       prev.map((p) => {
@@ -1809,17 +1857,16 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return {
           ...p,
           checkedOutAt: timeStr,
-          status: 'DISCHARGED',
+          status: 'CHECKED_OUT',
+          visitStatus: 'CHECKED_OUT',
           timeline: updatedTimeline,
         };
       })
     );
-    const pat = patients.find((p) => p.id === patientId && belongsToHospital(p.hospitalId));
-    if (pat) {
-      addAuditLog('Patient Checked Out', `Patient departed hospital premises at ${timeStr}.`, pat.id, pat.name);
-      addNotification('Patient Departure', `${pat.name} checked out at ${timeStr}.`, 'info', pat.id);
-    }
-    syncClinicalStatusToAppointments(patientId, 'DISCHARGED', 'Patient checked out at Front Desk');
+    addAuditLog('Patient Checked Out', `Patient departed hospital premises at ${timeStr}.`, target.id, target.name);
+    addNotification('Patient Departure', `${target.name} checked out at ${timeStr}.`, 'info', target.id);
+    syncClinicalStatusToAppointments(patientId, 'CHECKED_OUT', 'Patient checked out at Front Desk');
+    api.apiUpdatePatient(patientId, { status: 'CHECKED_OUT', visitStatus: 'CHECKED_OUT' }).catch(() => { });
   };
 
   // Multi-patient mobile lookup
@@ -1873,21 +1920,111 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   ) => {
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const dateStr = new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+    const patSnapshot = patients.find((p) => p.id === patientId && belongsToHospital(p.hospitalId));
     const resolvedConsultId =
-      data.consultationId || `CONS-${patientId}-${Date.now()}`;
+      patSnapshot?.activeVisitId ||
+      patSnapshot?.consultation?.consultationId ||
+      data.consultationId ||
+      `CONS-${patientId}-${Date.now()}`;
     const resolvedDoctorId = data.doctorId || effectiveUser?.id || currentUser?.id;
+    const nowIso = new Date().toISOString();
 
     setPatients((prev) =>
       prev.map((p) => {
         if (p.id !== patientId || !belongsToHospital(p.hospitalId)) return p;
 
-        let nextStatus: PatientStatus = p.status;
-        if (nextRoute === 'DISCHARGE') nextStatus = 'DISCHARGED';
-        else if (nextRoute === 'PHARMACY') nextStatus = 'PHARMACY_PENDING';
-        else if (nextRoute === 'LAB') nextStatus = 'LAB_ORDERED';
-        else if (nextRoute === 'FOLLOW_UP') nextStatus = 'FOLLOW_UP_SCHEDULED';
-        else if (nextRoute === 'REFERRAL') nextStatus = 'COMPLETED';
-        else if (p.status === 'WAITING_FOR_DOCTOR') nextStatus = 'IN_CONSULTATION';
+        const currentVisitStatus = p.visitStatus || p.status;
+        let nextVisitStatus: PatientStatus = currentVisitStatus;
+        if (nextRoute === 'DISCHARGE') {
+          nextVisitStatus = 'DISCHARGED';
+        } else if (nextRoute === 'LAB') {
+          nextVisitStatus = 'IN_LAB';
+        } else if (nextRoute === 'FOLLOW_UP') {
+          nextVisitStatus = 'FOLLOW_UP_SCHEDULED';
+        } else if (nextRoute === 'REFERRAL') {
+          nextVisitStatus = 'REFERRED_WAITING';
+        } else if (nextRoute === 'PHARMACY') {
+          if (
+            currentVisitStatus === 'WAITING_FOR_DOCTOR' ||
+            currentVisitStatus === 'LAB_REPORT_READY' ||
+            currentVisitStatus === 'LAB_COMPLETED' ||
+            currentVisitStatus === 'REFERRED_WAITING'
+          ) {
+            nextVisitStatus = 'IN_CONSULTATION';
+          }
+        } else if (nextRoute === 'NONE') {
+          if (currentVisitStatus === 'WAITING_FOR_DOCTOR') {
+            nextVisitStatus = 'IN_CONSULTATION';
+          }
+        }
+
+        // Preserve locked prescriptions & pharmacy orders once sent to Pharmacy
+        const isAlreadyPharmacyLocked = Boolean(
+          p.consultation?.pharmacyLocked ||
+            p.pharmacyOrder?.locked ||
+            (p.pharmacyStatus && p.pharmacyStatus !== 'NONE')
+        );
+        const incomingRx = data.prescriptions ?? p.consultation?.prescriptions ?? [];
+        const shouldSendToPharmacyNow =
+          !isAlreadyPharmacyLocked &&
+          incomingRx.length > 0 &&
+          (nextRoute === 'PHARMACY' || nextRoute === 'DISCHARGE' || nextRoute === 'FOLLOW_UP');
+
+        const finalPrescriptions = isAlreadyPharmacyLocked
+          ? (p.pharmacyOrder?.items && p.pharmacyOrder.items.length > 0
+              ? p.pharmacyOrder.items
+              : p.consultation?.prescriptions || []
+            ).map((rx) => ({ ...rx, locked: true }))
+          : shouldSendToPharmacyNow
+          ? incomingRx.map((rx) => ({ ...rx, locked: true }))
+          : incomingRx;
+
+        const finalPharmacyNote = isAlreadyPharmacyLocked
+          ? p.consultation?.pharmacyNote ?? null
+          : data.pharmacyNote !== undefined
+          ? data.pharmacyNote
+          : p.consultation?.pharmacyNote ?? null;
+
+        const nextPharmacyStatus = isAlreadyPharmacyLocked
+          ? p.pharmacyStatus && p.pharmacyStatus !== 'NONE'
+            ? p.pharmacyStatus
+            : p.pharmacyOrder?.status || 'PHARMACY_PENDING'
+          : shouldSendToPharmacyNow
+          ? 'PHARMACY_PENDING'
+          : p.pharmacyStatus || 'NONE';
+
+        const nextPharmacyOrder = isAlreadyPharmacyLocked
+          ? p.pharmacyOrder || {
+              id: `PO-${p.id}-${resolvedConsultId}`,
+              visitId: resolvedConsultId,
+              status: nextPharmacyStatus,
+              locked: true,
+              sentAt: p.consultation?.pharmacySentAt || nowIso,
+              items: finalPrescriptions,
+            }
+          : shouldSendToPharmacyNow
+          ? {
+              id: `PO-${p.id}-${resolvedConsultId}`,
+              visitId: resolvedConsultId,
+              status: 'PHARMACY_PENDING' as const,
+              locked: true,
+              sentAt: nowIso,
+              items: finalPrescriptions,
+            }
+          : p.pharmacyOrder ?? null;
+
+        const nextDoctor =
+          nextRoute === 'REFERRAL' && data.referral?.specialistName
+            ? data.referral.specialistName
+            : p.doctor;
+        const nextDepartment =
+          nextRoute === 'REFERRAL' && data.referral?.department
+            ? data.referral.department
+            : p.department;
+        const nextAssignedDoctorId =
+          nextRoute === 'REFERRAL' && data.referral?.specialistId
+            ? data.referral.specialistId
+            : p.assignedDoctorId;
 
         const updatedConsultation = {
           consultationId: p.consultation?.consultationId || resolvedConsultId,
@@ -1904,7 +2041,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           doctorNotes: data.doctorNotes ?? p.consultation?.doctorNotes ?? '',
           treatmentPlan: data.treatmentPlan ?? p.consultation?.treatmentPlan ?? '',
           generalAdvice: data.generalAdvice ?? p.consultation?.generalAdvice ?? [],
-          prescriptions: data.prescriptions ?? p.consultation?.prescriptions ?? [],
+          prescriptions: finalPrescriptions,
           labOrders: data.labOrders ?? p.consultation?.labOrders ?? [],
           followUp:
             data.followUp !== undefined ? data.followUp : (p.consultation?.followUp ?? null),
@@ -1912,10 +2049,13 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             data.referral !== undefined ? data.referral : (p.consultation?.referral ?? null),
           discharge:
             data.discharge !== undefined ? data.discharge : (p.consultation?.discharge ?? null),
-          pharmacyNote:
-            data.pharmacyNote !== undefined
-              ? data.pharmacyNote
-              : (p.consultation?.pharmacyNote ?? null),
+          pharmacyNote: finalPharmacyNote,
+          pharmacyLocked: isAlreadyPharmacyLocked || shouldSendToPharmacyNow,
+          pharmacySentAt:
+            p.consultation?.pharmacySentAt || (shouldSendToPharmacyNow ? nowIso : undefined),
+          stockDeducted: p.consultation?.stockDeducted,
+          dispensedAt: p.consultation?.dispensedAt,
+          dispensedBy: p.consultation?.dispensedBy,
           consultedAt: p.consultation?.consultedAt || `${dateStr} ${timeStr}`,
           consultedBy: data.doctor || p.doctor || effectiveUser?.name || currentUser?.name || 'Attending Doctor',
         };
@@ -1951,7 +2091,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           visitTime: timeStr,
           doctorName: data.doctor || p.doctor || effectiveUser?.name || currentUser?.name || 'Attending Doctor',
           doctorId: resolvedDoctorId,
-          department: p.department || 'General Medicine',
+          department: nextDepartment || 'General Medicine',
           chiefComplaint: updatedConsultation.chiefComplaint || p.symptoms?.join(', ') || 'General Consultation',
           historyOfPresentIllness: updatedConsultation.historyOfPresentIllness || p.hpi || '',
           nurseTriageHPI: p.hpi || '',
@@ -1983,31 +2123,37 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           nextRoute === 'NONE'
             ? p.timeline
             : [
-                ...p.timeline,
-                {
-                  id: createTimelineId(),
-                  time: timeStr,
-                  title:
-                    nextRoute === 'REFERRAL'
-                      ? 'Specialist Referral Issued'
-                      : `Doctor Consultation Updated`,
-                  description:
-                    nextRoute === 'REFERRAL' && updatedConsultation.referral
-                      ? `Referred to ${updatedConsultation.referral.department}${
-                          updatedConsultation.referral.specialistName
-                            ? ` (${updatedConsultation.referral.specialistName})`
-                            : ''
-                        }.`
-                      : `Clinical notes and diagnoses updated. Route: ${nextRoute}. Encounters recorded: ${currentEncounters.length}`,
-                  actor: data.doctor || p.doctor || effectiveUser?.name || currentUser?.name || 'Doctor',
-                  role: 'Doctor',
-                  stage: 'Doctor',
-                },
-              ];
+              ...p.timeline,
+              {
+                id: createTimelineId(),
+                time: timeStr,
+                title:
+                  nextRoute === 'REFERRAL'
+                    ? 'Specialist Referral Issued'
+                    : `Doctor Consultation Updated`,
+                description:
+                  nextRoute === 'REFERRAL' && updatedConsultation.referral
+                    ? `Referred to ${updatedConsultation.referral.department}${updatedConsultation.referral.specialistName
+                      ? ` (${updatedConsultation.referral.specialistName})`
+                      : ''
+                    }.`
+                    : `Clinical notes and diagnoses updated. Route: ${nextRoute}. Encounters recorded: ${currentEncounters.length}`,
+                actor: data.doctor || p.doctor || effectiveUser?.name || currentUser?.name || 'Doctor',
+                role: 'Doctor',
+                stage: 'Doctor',
+              },
+            ];
 
         return {
           ...p,
-          status: nextStatus,
+          status: nextVisitStatus,
+          visitStatus: nextVisitStatus,
+          pharmacyStatus: nextPharmacyStatus,
+          activeVisitId: resolvedConsultId,
+          doctor: nextDoctor,
+          department: nextDepartment,
+          assignedDoctorId: nextAssignedDoctorId,
+          pharmacyOrder: nextPharmacyOrder,
           consultation: updatedConsultation,
           encounters: currentEncounters,
           timeline: updatedTimeline,
@@ -2030,8 +2176,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else if (nextRoute === 'REFERRAL' && data.referral) {
         addNotification(
           'Specialist Referral Issued',
-          `${pat.name} referred to ${data.referral.department}${
-            data.referral.specialistName ? ` · ${data.referral.specialistName}` : ''
+          `${pat.name} referred to ${data.referral.department}${data.referral.specialistName ? ` · ${data.referral.specialistName}` : ''
           }.`,
           'info',
           pat.id
@@ -2043,20 +2188,18 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? 'DISCHARGED'
         : nextRoute === 'FOLLOW_UP'
           ? 'FOLLOW_UP_SCHEDULED'
-          : nextRoute === 'PHARMACY'
-            ? 'PHARMACY_PENDING'
-            : nextRoute === 'LAB'
-              ? 'LAB_ORDERED'
-              : nextRoute === 'REFERRAL'
-                ? 'COMPLETED'
-                : 'IN_CONSULTATION';
+          : nextRoute === 'LAB'
+            ? 'IN_LAB'
+            : nextRoute === 'REFERRAL'
+              ? 'REFERRED_WAITING'
+              : 'IN_CONSULTATION';
     syncClinicalStatusToAppointments(patientId, syncedConsultationStatus, `Doctor consultation (${nextRoute})`);
     api
       .apiSaveConsultation(
         patientId,
         {
           ...data,
-          consultationId: pat?.consultation?.consultationId || resolvedConsultId,
+          consultationId: resolvedConsultId,
           doctorId: resolvedDoctorId,
           hospitalId: data.hospitalId || currentHospitalId,
           doctor: data.doctor || pat?.doctor || effectiveUser?.name || currentUser?.name || 'Attending Doctor',
@@ -2173,6 +2316,10 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return {
           ...p,
           status: 'IN_CONSULTATION' as PatientStatus,
+          visitStatus: 'IN_CONSULTATION' as PatientStatus,
+          pharmacyStatus: 'NONE',
+          activeVisitId: `CONS-${p.id}-${Date.now()}`,
+          pharmacyOrder: null,
           doctor: assignedDoc,
           consultation: freshConsultation,
           encounters: updatedEncounters,
@@ -2194,48 +2341,250 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return pat?.encounters || [];
   };
 
+  const dispensingInFlightRef = useRef<Set<string>>(new Set());
+  const dispensedOrderKeysRef = useRef<Set<string>>(new Set());
+
   // 5. Pharmacy Workflow
-  const updatePharmacyStatus = (patientId: string, status: 'Preparing' | 'Ready' | 'Dispensed') => {
-    const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    setPatients((prev) =>
-      prev.map((p) => {
-        if (p.id !== patientId || !belongsToHospital(p.hospitalId)) return p;
-
-        let nextPatientStatus: PatientStatus = p.status;
-        if (status === 'Preparing') nextPatientStatus = 'PHARMACY_PENDING';
-        else if (status === 'Ready') nextPatientStatus = 'PHARMACY_READY';
-        else if (status === 'Dispensed') nextPatientStatus = 'COMPLETED';
-
-        const updatedTimeline = [
-          ...p.timeline,
-          {
-            id: createTimelineId(),
-            time: timeStr,
-            title: `Pharmacy: Prescription ${status}`,
-            description: `Medication order marked as ${status} by Pharmacy.`,
-            actor: 'Pharmacist Ramesh',
-            role: 'Pharmacy',
-            stage: 'Pharmacy',
-          },
-        ];
-
-        return { ...p, status: nextPatientStatus, timeline: updatedTimeline };
-      })
-    );
-
+  const updatePharmacyStatus = async (
+    patientId: string,
+    status: 'Preparing' | 'Ready' | 'Dispensed'
+  ): Promise<{ success: boolean; error?: string }> => {
     const pat = patients.find((p) => p.id === patientId && belongsToHospital(p.hospitalId));
-    if (pat) {
+    if (!pat) {
+      return { success: false, error: 'Patient prescription order not found.' };
+    }
+
+    const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const dispensedBy = effectiveUser?.name || currentUser?.name || 'Pharmacist';
+
+    if (status !== 'Dispensed') {
+      const targetPharmStatus = status === 'Ready' ? 'PHARMACY_READY' : 'PHARMACY_PENDING';
+      setPatients((prev) =>
+        prev.map((p) => {
+          if (p.id !== patientId || !belongsToHospital(p.hospitalId)) return p;
+          const updatedTimeline = [
+            ...p.timeline,
+            {
+              id: createTimelineId(),
+              time: timeStr,
+              title: `Pharmacy: Prescription ${status}`,
+              description: `Medication order marked as ${status} by Pharmacy.`,
+              actor: dispensedBy,
+              role: 'Pharmacy',
+              stage: 'Pharmacy',
+            },
+          ];
+          return {
+            ...p,
+            pharmacyStatus: targetPharmStatus,
+            pharmacyOrder: p.pharmacyOrder
+              ? { ...p.pharmacyOrder, status: targetPharmStatus }
+              : p.pharmacyOrder,
+            timeline: updatedTimeline,
+          };
+        })
+      );
+
       addAuditLog(`Prescription ${status}`, `Prescription marked as ${status}.`, pat.id, pat.name);
       if (status === 'Ready') {
         addNotification('Prescription Ready', `Medicines ready for ${pat.name} at Pharmacy Counter.`, 'success', pat.id);
-      } else if (status === 'Dispensed') {
-        addNotification('Medicines Dispensed', `Medicines dispensed to ${pat.name}.`, 'success', pat.id);
       }
+      api.apiFulfillPharmacyOrder(patientId, status, dispensedBy, currentHospitalId).catch(() => { });
+      return { success: true };
     }
-    if (status === 'Dispensed') {
-      syncClinicalStatusToAppointments(patientId, 'COMPLETED', 'Pharmacy dispensing completed');
+
+    const orderKey = `${currentHospitalId}::${patientId}::${pat.activeVisitId || pat.consultation?.consultationId || 'active'}`;
+    const isAlreadyDispensed =
+      pat.pharmacyStatus === 'DISPENSED' ||
+      pat.pharmacyOrder?.status === 'DISPENSED' ||
+      pat.status === 'COMPLETED' ||
+      Boolean(pat.consultation?.stockDeducted) ||
+      dispensedOrderKeysRef.current.has(orderKey);
+
+    if (isAlreadyDispensed || dispensingInFlightRef.current.has(orderKey)) {
+      return {
+        success: false,
+        error: 'This prescription order has already been dispensed. Duplicate stock deduction prevented.',
+      };
     }
-    api.apiFulfillPharmacyOrder(patientId, status).catch(() => { });
+
+    dispensingInFlightRef.current.add(orderKey);
+    try {
+      const todayYmd = getHospitalDateTimeParts(Date.now(), hospitalTimezone).dateStr;
+      const rxItems =
+        (pat.pharmacyOrder?.items && pat.pharmacyOrder.items.length > 0
+          ? pat.pharmacyOrder.items
+          : pat.consultation?.prescriptions) || [];
+      const currHospInventory = allPharmacyInventory.filter((item) => belongsToHospital(item.hospitalId));
+
+      const validation = deductInventoryForPrescription({
+        inventory: currHospInventory,
+        prescriptions: rxItems,
+        todayYmd,
+        alreadyDispensed: false,
+      });
+
+      if (!validation.success) {
+        return {
+          success: false,
+          error: validation.error || 'Requested quantity exceeds available pharmacy stock.',
+        };
+      }
+
+      if (api.API_BASE_URL) {
+        const apiRes = await api
+          .apiFulfillPharmacyOrder(patientId, 'Dispensed', dispensedBy, currentHospitalId)
+          .catch(
+            () =>
+              ({ success: false }) as {
+                success: boolean;
+                inventory?: PharmacyInventoryItem[];
+                code?: string;
+                error?: string;
+              }
+          );
+
+        if (apiRes && apiRes.success) {
+          if (Array.isArray((apiRes as any).inventory)) {
+            const serverInv = (apiRes as any).inventory as PharmacyInventoryItem[];
+            setAllPharmacyInventory((prev) => {
+              const otherHosp = prev.filter((item) => !belongsToHospital(item.hospitalId));
+              return deduplicateById([
+                ...otherHosp,
+                ...serverInv.map((it) => ({ ...it, hospitalId: it.hospitalId || currentHospitalId })),
+              ]);
+            });
+          } else {
+            setAllPharmacyInventory((prev) => {
+              const otherHosp = prev.filter((item) => !belongsToHospital(item.hospitalId));
+              const hospInv = prev.filter((item) => belongsToHospital(item.hospitalId));
+              const res = deductInventoryForPrescription({
+                inventory: hospInv,
+                prescriptions: rxItems,
+                todayYmd,
+                alreadyDispensed: false,
+              });
+              return res.success ? deduplicateById([...otherHosp, ...res.updatedInventory]) : prev;
+            });
+          }
+        } else {
+          if (apiRes && Array.isArray((apiRes as any).inventory)) {
+            const serverInv = (apiRes as any).inventory as PharmacyInventoryItem[];
+            setAllPharmacyInventory((prev) => {
+              const otherHosp = prev.filter((item) => !belongsToHospital(item.hospitalId));
+              return deduplicateById([
+                ...otherHosp,
+                ...serverInv.map((it) => ({ ...it, hospitalId: it.hospitalId || currentHospitalId })),
+              ]);
+            });
+          }
+
+          const serverCode = String((apiRes as any)?.code || '');
+          const isServerRejection =
+            ['INSUFFICIENT_STOCK', 'ALREADY_DISPENSED', 'BATCH_NOT_FOUND', 'INVALID_QUANTITY'].includes(serverCode) ||
+            backendStatus === 'connected';
+
+          if (isServerRejection) {
+            return {
+              success: false,
+              error: (apiRes as any)?.error || 'Could not dispense prescription due to stock validation.',
+            };
+          }
+
+          setAllPharmacyInventory((prev) => {
+            const otherHosp = prev.filter((item) => !belongsToHospital(item.hospitalId));
+            const hospInv = prev.filter((item) => belongsToHospital(item.hospitalId));
+            const res = deductInventoryForPrescription({
+              inventory: hospInv,
+              prescriptions: rxItems,
+              todayYmd,
+              alreadyDispensed: false,
+            });
+            return res.success ? deduplicateById([...otherHosp, ...res.updatedInventory]) : prev;
+          });
+        }
+      } else {
+        setAllPharmacyInventory((prev) => {
+          const otherHosp = prev.filter((item) => !belongsToHospital(item.hospitalId));
+          const hospInv = prev.filter((item) => belongsToHospital(item.hospitalId));
+          const res = deductInventoryForPrescription({
+            inventory: hospInv,
+            prescriptions: rxItems,
+            todayYmd,
+            alreadyDispensed: false,
+          });
+          return res.success ? deduplicateById([...otherHosp, ...res.updatedInventory]) : prev;
+        });
+      }
+
+      dispensedOrderKeysRef.current.add(orderKey);
+      const nowIso = new Date().toISOString();
+
+      setPatients((prev) =>
+        prev.map((p) => {
+          if (p.id !== patientId || !belongsToHospital(p.hospitalId)) return p;
+          const currentVisit = p.visitStatus || p.status;
+          const preservedVisitStatus: PatientStatus =
+            currentVisit === 'PHARMACY_PENDING' || currentVisit === 'PHARMACY_READY'
+              ? 'DISCHARGED'
+              : currentVisit;
+          const updatedTimeline = [
+            ...p.timeline,
+            {
+              id: createTimelineId(),
+              time: timeStr,
+              title: 'Pharmacy: Prescription Dispensed',
+              description:
+                validation.deductions.length > 0
+                  ? `Medication order dispensed and stock deducted (${validation.deductions
+                      .map((d) => `${d.medicineName}: -${d.deductedQty} ${d.unitType}`)
+                      .join(', ')}).`
+                  : 'Medication order marked as Dispensed by Pharmacy.',
+              actor: dispensedBy,
+              role: 'Pharmacy',
+              stage: 'Pharmacy',
+            },
+          ];
+          return {
+            ...p,
+            status: preservedVisitStatus,
+            visitStatus: preservedVisitStatus,
+            pharmacyStatus: 'DISPENSED',
+            pharmacyOrder: p.pharmacyOrder
+              ? {
+                  ...p.pharmacyOrder,
+                  status: 'DISPENSED',
+                  dispensedAt: nowIso,
+                  dispensedBy,
+                }
+              : p.pharmacyOrder,
+            consultation: p.consultation
+              ? {
+                  ...p.consultation,
+                  pharmacyLocked: true,
+                  stockDeducted: true,
+                  dispensedAt: nowIso,
+                  dispensedBy,
+                }
+              : p.consultation,
+            timeline: updatedTimeline,
+          };
+        })
+      );
+
+      const deductionAuditNote =
+        validation.deductions.length > 0
+          ? ` Stock deducted: ${validation.deductions
+              .map((d) => `${d.medicineName} [${d.batchNumber}] ${d.previousStock} -> ${d.remainingStock} ${d.unitType}`)
+              .join('; ')}.`
+          : '';
+      addAuditLog('Prescription Dispensed', `Prescription marked as Dispensed.${deductionAuditNote}`, pat.id, pat.name);
+      addNotification('Medicines Dispensed', `Medicines dispensed to ${pat.name}. Ready for Front Desk Check-Out.`, 'success', pat.id);
+
+      return { success: true };
+    } finally {
+      dispensingInFlightRef.current.delete(orderKey);
+    }
   };
 
   // 6. Laboratory Workflow
@@ -2262,9 +2611,9 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           };
         });
 
-        // Determine patient stage
+        // Determine patient stage for the active visit
         const anyPending = updatedOrders.some((o) => o.status !== 'Completed');
-        const nextStatus: PatientStatus = anyPending ? 'LAB_PROCESSING' : 'LAB_COMPLETED';
+        const nextStatus: PatientStatus = anyPending ? 'IN_LAB' : 'LAB_REPORT_READY';
 
         const updatedTimeline = [
           ...p.timeline,
@@ -2273,7 +2622,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             time: timeStr,
             title: `Lab Test: ${status}`,
             description: `Investigation #${labOrderId} marked as ${status}.`,
-            actor: 'Vikram Joshi (Lab Tech)',
+            actor: effectiveUser?.name || currentUser?.name || 'Lab Technician',
             role: 'Laboratory',
             stage: 'Laboratory',
           },
@@ -2282,6 +2631,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return {
           ...p,
           status: nextStatus,
+          visitStatus: nextStatus,
           consultation: {
             ...p.consultation,
             labOrders: updatedOrders,
@@ -2298,7 +2648,13 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addNotification('Lab Results Ready', `Diagnostic reports published for ${pat.name}.`, 'success', pat.id);
       }
     }
-    api.apiCompleteLabOrder(labOrderId, results || []).catch(() => { });
+    api.apiCompleteLabOrder(
+      labOrderId,
+      results || [],
+      '',
+      effectiveUser?.name || currentUser?.name || 'Lab Technician',
+      status
+    ).catch(() => { });
   };
 
   // 7. Follow-up Scheduler

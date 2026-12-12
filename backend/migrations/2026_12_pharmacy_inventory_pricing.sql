@@ -80,3 +80,7 @@ PREPARE s_pn8 FROM @sql_rx_buy; EXECUTE s_pn8; DEALLOCATE PREPARE s_pn8;
 SET @rx_ret_col := (SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'prescriptions' AND COLUMN_NAME = 'retail_unit_price');
 SET @sql_rx_ret := IF(@rx_ret_col = 0, 'ALTER TABLE `prescriptions` ADD COLUMN `retail_unit_price` DECIMAL(10,2) NULL AFTER `buying_cost`', 'SELECT 1');
 PREPARE s_pn9 FROM @sql_rx_ret; EXECUTE s_pn9; DEALLOCATE PREPARE s_pn9;
+
+SET @rx_sded_col := (SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'prescriptions' AND COLUMN_NAME = 'stock_deducted');
+SET @sql_rx_sded := IF(@rx_sded_col = 0, 'ALTER TABLE `prescriptions` ADD COLUMN `stock_deducted` TINYINT(1) NOT NULL DEFAULT 0 AFTER `status`', 'SELECT 1');
+PREPARE s_pn10 FROM @sql_rx_sded; EXECUTE s_pn10; DEALLOCATE PREPARE s_pn10;

@@ -43,14 +43,19 @@ export function mapPatientStatusToAppointmentStatus(
     case 'WAITING_FOR_DOCTOR':
       return 'Checked In';
     case 'IN_CONSULTATION':
+    case 'IN_LAB':
     case 'LAB_ORDERED':
     case 'LAB_PROCESSING':
+    case 'LAB_REPORT_READY':
     case 'LAB_COMPLETED':
+    case 'REFERRED_WAITING':
     case 'PHARMACY_PENDING':
     case 'PHARMACY_READY':
       return 'In Consultation';
     case 'FOLLOW_UP_SCHEDULED':
+    case 'CLINICAL_COMPLETE':
     case 'DISCHARGED':
+    case 'CHECKED_OUT':
     case 'COMPLETED':
       return 'Completed';
     default:

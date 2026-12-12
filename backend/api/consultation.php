@@ -7,6 +7,8 @@ if (file_exists(__DIR__ . '/config.php')) {
     require_once 'config.php';
 }
 
+require_once __DIR__ . '/session_helper.php';
+
 $pdo = getDbConnection();
 $method = $_SERVER['REQUEST_METHOD'];
 $action = $_GET['action'] ?? '';
@@ -142,7 +144,48 @@ function ensureConsultationSchema(PDO $pdo): void {
             if (!in_array('retail_unit_price', $rxCols, true)) {
                 $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `retail_unit_price` DECIMAL(10,2) NULL AFTER `buying_cost`");
             }
+            if (!in_array('is_locked', $rxCols, true)) {
+                $pdo->exec("ALTER TABLE `prescriptions` ADD COLUMN `is_locked` TINYINT(1) NOT NULL DEFAULT 0 AFTER `status`");
+            }
         }
+        $patCols = getTableColumns($pdo, 'patients', true);
+        if (!empty($patCols)) {
+            if (!in_array('visit_status', $patCols, true)) {
+                $pdo->exec("ALTER TABLE `patients` ADD COLUMN `visit_status` VARCHAR(50) NULL AFTER `status`");
+            }
+            if (!in_array('pharmacy_status', $patCols, true)) {
+                $pdo->exec("ALTER TABLE `patients` ADD COLUMN `pharmacy_status` VARCHAR(40) NOT NULL DEFAULT 'NONE' AFTER `visit_status`");
+            }
+            if (!in_array('active_visit_id', $patCols, true)) {
+                $pdo->exec("ALTER TABLE `patients` ADD COLUMN `active_visit_id` VARCHAR(64) NULL AFTER `pharmacy_status`");
+            }
+            if (!in_array('assigned_doctor_id', $patCols, true)) {
+                $pdo->exec("ALTER TABLE `patients` ADD COLUMN `assigned_doctor_id` VARCHAR(64) NULL AFTER `active_visit_id`");
+            }
+        }
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `pharmacy_orders` (
+                `id` VARCHAR(64) PRIMARY KEY,
+                `hospital_id` VARCHAR(50) NULL,
+                `patient_id` VARCHAR(50) NOT NULL,
+                `visit_id` VARCHAR(64) NOT NULL,
+                `consultation_id` INT NULL,
+                `doctor_id` VARCHAR(64) NULL,
+                `doctor_name` VARCHAR(150) NOT NULL DEFAULT '',
+                `items_json` JSON NOT NULL,
+                `pharmacy_note_json` JSON NULL,
+                `pharmacy_status` ENUM('PHARMACY_PENDING', 'PHARMACY_READY', 'DISPENSED') NOT NULL DEFAULT 'PHARMACY_PENDING',
+                `is_locked` TINYINT(1) NOT NULL DEFAULT 1,
+                `sent_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+                `dispensed_at` DATETIME NULL,
+                `dispensed_by` VARCHAR(150) NULL,
+                `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY `uniq_pharm_order_visit` (`patient_id`, `visit_id`),
+                INDEX `idx_pharm_order_status` (`pharmacy_status`),
+                INDEX `idx_pharm_order_patient` (`patient_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
+        getTableColumns($pdo, 'prescriptions', true);
     } catch (Throwable $e) {
         // Non-fatal fallback if database user lacks DDL permissions
     }
@@ -343,75 +386,140 @@ try {
         }
     }
 
-    // 3. Replace Prescriptions for this consultation (preserve Draft vs Pending status)
-    $pdo->prepare('DELETE FROM prescriptions WHERE consultation_id = :cid')->execute([':cid' => $consultationId]);
-    if (!empty($data['prescriptions']) && is_array($data['prescriptions'])) {
-        $rxRowStatus = $nextRoute === 'NONE' ? 'Draft' : 'Pending';
-        $stmtRx = $pdo->prepare('
-            INSERT INTO prescriptions (
-                id, consultation_id, patient_id, doctor_id, medicine, medicine_code, generic_name,
-                batch_number, expiry_date, unit_type, strength, form,
-                dosage, frequency, duration, quantity, prescribed_qty_num, buying_cost, retail_unit_price,
-                quantity_manual_override, timing, route, instructions, sort_order, status
-            ) VALUES (
-                :id, :cid, :pid, :docId, :med, :medCode, :genName,
-                :batchNum, :expDate, :unitType, :str, :form,
-                :dos, :freq, :dur, :qty, :qtyNum, :buyCost, :retPrice,
-                :qtyMan, :time, :route, :ins, :sortOrder, :status
-            )
-            ON DUPLICATE KEY UPDATE
-                consultation_id = VALUES(consultation_id),
-                doctor_id = VALUES(doctor_id),
-                medicine = VALUES(medicine),
-                medicine_code = VALUES(medicine_code),
-                generic_name = VALUES(generic_name),
-                batch_number = VALUES(batch_number),
-                expiry_date = VALUES(expiry_date),
-                unit_type = VALUES(unit_type),
-                strength = VALUES(strength),
-                form = VALUES(form),
-                dosage = VALUES(dosage),
-                frequency = VALUES(frequency),
-                duration = VALUES(duration),
-                quantity = VALUES(quantity),
-                prescribed_qty_num = VALUES(prescribed_qty_num),
-                buying_cost = VALUES(buying_cost),
-                retail_unit_price = VALUES(retail_unit_price),
-                quantity_manual_override = VALUES(quantity_manual_override),
-                timing = VALUES(timing),
-                route = VALUES(route),
-                instructions = VALUES(instructions),
-                sort_order = VALUES(sort_order),
-                status = VALUES(status)
-        ');
-        foreach ($data['prescriptions'] as $idx => $rx) {
-            $rxId = $rx['id'] ?? ('RX-' . time() . '-' . $idx . '-' . rand(100, 999));
-            $stmtRx->execute([
-                ':id' => $rxId,
-                ':cid' => $consultationId,
+    // Lock patient row so visit_status & pharmacy_status remain decoupled and race-safe
+    $stmtPatLock = $pdo->prepare('SELECT status, visit_status, pharmacy_status, department, doctor, assigned_doctor_id FROM patients WHERE id = :pid LIMIT 1 FOR UPDATE');
+    $stmtPatLock->execute([':pid' => $patientId]);
+    $patientLockRow = $stmtPatLock->fetch() ?: [];
+
+    // 3. Prescriptions & Locked Pharmacy Orders Guard
+    $rxColsNow = getTableColumns($pdo, 'prescriptions', true);
+    $hasRxLockCol = in_array('is_locked', $rxColsNow, true);
+
+    $isAlreadyPharmacyLocked = false;
+    if (tableExists($pdo, 'pharmacy_orders')) {
+        $stmtPoCheck = $pdo->prepare('SELECT id, is_locked, pharmacy_status FROM pharmacy_orders WHERE patient_id = :pid AND visit_id = :vid LIMIT 1 FOR UPDATE');
+        $stmtPoCheck->execute([':pid' => $patientId, ':vid' => $consultationUid]);
+        $existingPo = $stmtPoCheck->fetch();
+        if ($existingPo && !empty($existingPo['is_locked'])) {
+            $isAlreadyPharmacyLocked = true;
+        }
+    }
+    if (!$isAlreadyPharmacyLocked && $hasRxLockCol) {
+        $stmtRxLockCheck = $pdo->prepare('SELECT COUNT(*) FROM prescriptions WHERE consultation_id = :cid AND (is_locked = 1 OR status IN ("Ready", "Dispensed"))');
+        $stmtRxLockCheck->execute([':cid' => $consultationId]);
+        if ((int)$stmtRxLockCheck->fetchColumn() > 0) {
+            $isAlreadyPharmacyLocked = true;
+        }
+    }
+
+    $shouldSendToPharmacy = !empty($data['prescriptions']) && is_array($data['prescriptions']) && (
+        $nextRoute === 'PHARMACY' ||
+        (($nextRoute === 'DISCHARGE' || $nextRoute === 'FOLLOW_UP') && !$isAlreadyPharmacyLocked)
+    );
+
+    if (!$isAlreadyPharmacyLocked) {
+        $pdo->prepare('DELETE FROM prescriptions WHERE consultation_id = :cid')->execute([':cid' => $consultationId]);
+        if (!empty($data['prescriptions']) && is_array($data['prescriptions'])) {
+            $rxRowStatus = $nextRoute === 'NONE' ? 'Draft' : 'Pending';
+            $rxLockFlag = $shouldSendToPharmacy ? 1 : 0;
+            $stmtRx = $pdo->prepare('
+                INSERT INTO prescriptions (
+                    id, consultation_id, patient_id, doctor_id, medicine, medicine_code, generic_name,
+                    batch_number, expiry_date, unit_type, strength, form,
+                    dosage, frequency, duration, quantity, prescribed_qty_num, buying_cost, retail_unit_price,
+                    quantity_manual_override, timing, route, instructions, sort_order, status' . ($hasRxLockCol ? ', is_locked' : '') . '
+                ) VALUES (
+                    :id, :cid, :pid, :docId, :med, :medCode, :genName,
+                    :batchNum, :expDate, :unitType, :str, :form,
+                    :dos, :freq, :dur, :qty, :qtyNum, :buyCost, :retPrice,
+                    :qtyMan, :time, :route, :ins, :sortOrder, :status' . ($hasRxLockCol ? ', :isLocked' : '') . '
+                )
+                ON DUPLICATE KEY UPDATE
+                    consultation_id = VALUES(consultation_id),
+                    doctor_id = VALUES(doctor_id),
+                    medicine = VALUES(medicine),
+                    medicine_code = VALUES(medicine_code),
+                    generic_name = VALUES(generic_name),
+                    batch_number = VALUES(batch_number),
+                    expiry_date = VALUES(expiry_date),
+                    unit_type = VALUES(unit_type),
+                    strength = VALUES(strength),
+                    form = VALUES(form),
+                    dosage = VALUES(dosage),
+                    frequency = VALUES(frequency),
+                    duration = VALUES(duration),
+                    quantity = VALUES(quantity),
+                    prescribed_qty_num = VALUES(prescribed_qty_num),
+                    buying_cost = VALUES(buying_cost),
+                    retail_unit_price = VALUES(retail_unit_price),
+                    quantity_manual_override = VALUES(quantity_manual_override),
+                    timing = VALUES(timing),
+                    route = VALUES(route),
+                    instructions = VALUES(instructions),
+                    sort_order = VALUES(sort_order),
+                    status = VALUES(status)' . ($hasRxLockCol ? ', is_locked = VALUES(is_locked)' : '') . '
+            ');
+            foreach ($data['prescriptions'] as $idx => $rx) {
+                $rxId = $rx['id'] ?? ('RX-' . time() . '-' . $idx . '-' . rand(100, 999));
+                $rxParams = [
+                    ':id' => $rxId,
+                    ':cid' => $consultationId,
+                    ':pid' => $patientId,
+                    ':docId' => $rx['doctorId'] ?? $doctorId,
+                    ':med' => $rx['medicine'] ?? 'Medicine',
+                    ':medCode' => $rx['medicineCode'] ?? null,
+                    ':genName' => $rx['genericName'] ?? null,
+                    ':batchNum' => $rx['batchNumber'] ?? null,
+                    ':expDate' => $rx['expiryDate'] ?? null,
+                    ':unitType' => $rx['unitType'] ?? null,
+                    ':str' => $rx['strength'] ?? '',
+                    ':form' => $rx['form'] ?? 'Tablet',
+                    ':dos' => $rx['dosage'] ?? '',
+                    ':freq' => $rx['frequency'] ?? '',
+                    ':dur' => $rx['duration'] ?? '',
+                    ':qty' => $rx['quantity'] ?? '',
+                    ':qtyNum' => isset($rx['prescribedQtyNum']) ? (float)$rx['prescribedQtyNum'] : null,
+                    ':buyCost' => isset($rx['buyingCost']) ? (float)$rx['buyingCost'] : null,
+                    ':retPrice' => isset($rx['retailUnitPrice']) ? (float)$rx['retailUnitPrice'] : null,
+                    ':qtyMan' => !empty($rx['quantityManualOverride']) ? 1 : 0,
+                    ':time' => $rx['timing'] ?? '',
+                    ':route' => $rx['route'] ?? 'Oral',
+                    ':ins' => $rx['instructions'] ?? '',
+                    ':sortOrder' => (int)$idx,
+                    ':status' => $rxRowStatus,
+                ];
+                if ($hasRxLockCol) {
+                    $rxParams[':isLocked'] = $rxLockFlag;
+                }
+                $stmtRx->execute($rxParams);
+            }
+        }
+
+        if ($shouldSendToPharmacy && tableExists($pdo, 'pharmacy_orders')) {
+            $poId = 'PO-' . $patientId . '-' . preg_replace('/[^A-Za-z0-9_-]/', '', $consultationUid);
+            $stmtPo = $pdo->prepare('
+                INSERT INTO pharmacy_orders (
+                    id, hospital_id, patient_id, visit_id, consultation_id, doctor_id, doctor_name,
+                    items_json, pharmacy_note_json, pharmacy_status, is_locked, sent_at
+                ) VALUES (
+                    :id, :hospId, :pid, :vid, :cid, :docId, :docName,
+                    :items, :pnote, "PHARMACY_PENDING", 1, NOW()
+                )
+                ON DUPLICATE KEY UPDATE
+                    items_json = IF(is_locked = 1, items_json, VALUES(items_json)),
+                    pharmacy_note_json = IF(is_locked = 1, pharmacy_note_json, VALUES(pharmacy_note_json)),
+                    is_locked = 1
+            ');
+            $stmtPo->execute([
+                ':id' => substr($poId, 0, 64),
+                ':hospId' => $hospitalId,
                 ':pid' => $patientId,
-                ':docId' => $rx['doctorId'] ?? $doctorId,
-                ':med' => $rx['medicine'] ?? 'Medicine',
-                ':medCode' => $rx['medicineCode'] ?? null,
-                ':genName' => $rx['genericName'] ?? null,
-                ':batchNum' => $rx['batchNumber'] ?? null,
-                ':expDate' => $rx['expiryDate'] ?? null,
-                ':unitType' => $rx['unitType'] ?? null,
-                ':str' => $rx['strength'] ?? '',
-                ':form' => $rx['form'] ?? 'Tablet',
-                ':dos' => $rx['dosage'] ?? '',
-                ':freq' => $rx['frequency'] ?? '',
-                ':dur' => $rx['duration'] ?? '',
-                ':qty' => $rx['quantity'] ?? '',
-                ':qtyNum' => isset($rx['prescribedQtyNum']) ? (float)$rx['prescribedQtyNum'] : null,
-                ':buyCost' => isset($rx['buyingCost']) ? (float)$rx['buyingCost'] : null,
-                ':retPrice' => isset($rx['retailUnitPrice']) ? (float)$rx['retailUnitPrice'] : null,
-                ':qtyMan' => !empty($rx['quantityManualOverride']) ? 1 : 0,
-                ':time' => $rx['timing'] ?? '',
-                ':route' => $rx['route'] ?? 'Oral',
-                ':ins' => $rx['instructions'] ?? '',
-                ':sortOrder' => (int)$idx,
-                ':status' => $rxRowStatus,
+                ':vid' => $consultationUid,
+                ':cid' => $consultationId,
+                ':docId' => $doctorId,
+                ':docName' => $doctorName,
+                ':items' => json_encode($data['prescriptions']),
+                ':pnote' => $pharmacyNoteJson,
             ]);
         }
     }
@@ -529,16 +637,72 @@ try {
         ]);
     }
 
-    // 8. Update Patient Status
-    $newStatus = 'IN_CONSULTATION';
-    if ($nextRoute === 'PHARMACY') $newStatus = 'PHARMACY_PENDING';
-    elseif ($nextRoute === 'LAB') $newStatus = 'LAB_ORDERED';
-    elseif ($nextRoute === 'FOLLOW_UP') $newStatus = 'FOLLOW_UP_SCHEDULED';
-    elseif ($nextRoute === 'DISCHARGE') $newStatus = 'DISCHARGED';
-    elseif ($nextRoute === 'REFERRAL') $newStatus = 'COMPLETED';
+    // 8. Update Decoupled Visit Status, Pharmacy Status & Referral Routing
+    $currentVisitStatus = !empty($patientLockRow['visit_status'])
+        ? (string)$patientLockRow['visit_status']
+        : (string)($patientLockRow['status'] ?? 'IN_CONSULTATION');
+    $currentPharmStatus = !empty($patientLockRow['pharmacy_status'])
+        ? (string)$patientLockRow['pharmacy_status']
+        : 'NONE';
 
-    $stmtU = $pdo->prepare('UPDATE patients SET status = :s WHERE id = :id');
-    $stmtU->execute([':s' => $newStatus, ':id' => $patientId]);
+    $newVisitStatus = $currentVisitStatus ?: 'IN_CONSULTATION';
+    if ($nextRoute === 'DISCHARGE') {
+        $newVisitStatus = 'DISCHARGED';
+    } elseif ($nextRoute === 'LAB') {
+        $newVisitStatus = 'IN_LAB';
+    } elseif ($nextRoute === 'FOLLOW_UP') {
+        $newVisitStatus = 'FOLLOW_UP_SCHEDULED';
+    } elseif ($nextRoute === 'REFERRAL') {
+        $newVisitStatus = 'REFERRED_WAITING';
+    } elseif ($nextRoute === 'PHARMACY') {
+        // Sending Rx to Pharmacy keeps consultation visit open until Doctor completes Outcome & Closure
+        if (in_array($currentVisitStatus, ['WAITING_FOR_DOCTOR', 'REGISTERED', 'WAITING_FOR_NURSE', 'TRIAGE_IN_PROGRESS', 'LAB_REPORT_READY', 'LAB_COMPLETED', 'REFERRED_WAITING', ''], true)) {
+            $newVisitStatus = 'IN_CONSULTATION';
+        }
+    } elseif ($nextRoute === 'NONE') {
+        if (in_array($currentVisitStatus, ['WAITING_FOR_DOCTOR', ''], true)) {
+            $newVisitStatus = 'IN_CONSULTATION';
+        }
+    }
+
+    $resolvedPharmStatus = $currentPharmStatus;
+    if ($shouldSendToPharmacy && ($resolvedPharmStatus === 'NONE' || $resolvedPharmStatus === '')) {
+        $resolvedPharmStatus = 'PHARMACY_PENDING';
+    }
+
+    $patColsNow = getTableColumns($pdo, 'patients', true);
+    $patUpdates = ['status = :s'];
+    $patParams = [':s' => $newVisitStatus, ':id' => $patientId];
+
+    if (in_array('visit_status', $patColsNow, true)) {
+        $patUpdates[] = 'visit_status = :vs';
+        $patParams[':vs'] = $newVisitStatus;
+    }
+    if (in_array('pharmacy_status', $patColsNow, true)) {
+        $patUpdates[] = 'pharmacy_status = :ps';
+        $patParams[':ps'] = $resolvedPharmStatus;
+    }
+    if (in_array('active_visit_id', $patColsNow, true)) {
+        $patUpdates[] = 'active_visit_id = :vid';
+        $patParams[':vid'] = $consultationUid;
+    }
+    if ($nextRoute === 'REFERRAL' && !empty($data['referral']) && !empty($data['referral']['department'])) {
+        $ref = $data['referral'];
+        $patUpdates[] = 'department = :refDept';
+        $patParams[':refDept'] = trim((string)$ref['department']);
+        if (!empty($ref['specialistName'])) {
+            $patUpdates[] = 'doctor = :refDoc';
+            $patParams[':refDoc'] = trim((string)$ref['specialistName']);
+        }
+        if (in_array('assigned_doctor_id', $patColsNow, true) && !empty($ref['specialistId'])) {
+            $patUpdates[] = 'assigned_doctor_id = :refDocId';
+            $patParams[':refDocId'] = trim((string)$ref['specialistId']);
+        }
+    }
+
+    $stmtU = $pdo->prepare('UPDATE patients SET ' . implode(', ', $patUpdates) . ' WHERE id = :id');
+    $stmtU->execute($patParams);
+    $newStatus = $newVisitStatus;
 
     // 9. Timeline Event on submitted transitions
     if ($nextRoute !== 'NONE') {
@@ -590,8 +754,12 @@ try {
         'success' => true,
         'message' => $nextRoute === 'NONE' ? 'Consultation draft saved' : 'Consultation saved successfully',
         'consultationId' => $consultationUid,
+        'visitId' => $consultationUid,
         'dbConsultationId' => $consultationId,
         'status' => $newStatus,
+        'visitStatus' => $newStatus,
+        'pharmacyStatus' => $resolvedPharmStatus,
+        'pharmacyLocked' => ($isAlreadyPharmacyLocked || $shouldSendToPharmacy),
     ]);
 } catch (Throwable $e) {
     $pdo->rollBack();

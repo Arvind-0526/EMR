@@ -4,14 +4,25 @@ export type PatientStatus =
   | 'TRIAGE_IN_PROGRESS'
   | 'WAITING_FOR_DOCTOR'
   | 'IN_CONSULTATION'
+  | 'IN_LAB'
   | 'LAB_ORDERED'
   | 'LAB_PROCESSING'
+  | 'LAB_REPORT_READY'
   | 'LAB_COMPLETED'
+  | 'REFERRED_WAITING'
   | 'PHARMACY_PENDING'
   | 'PHARMACY_READY'
   | 'FOLLOW_UP_SCHEDULED'
+  | 'CLINICAL_COMPLETE'
   | 'DISCHARGED'
+  | 'CHECKED_OUT'
   | 'COMPLETED';
+
+export type PharmacyOrderStatus =
+  | 'NONE'
+  | 'PHARMACY_PENDING'
+  | 'PHARMACY_READY'
+  | 'DISPENSED';
 
 export type PriorityLevel = 'Normal' | 'Priority' | 'Urgent';
 export type AppointmentType = 'Walk-in' | 'Appointment' | 'Emergency';
@@ -83,6 +94,7 @@ export interface PrescriptionItem {
   route: string; // Oral, Topical, IV, IM, SC, Inhalation, Ophthalmic, etc.
   instructions?: string;
   doctorId?: string;
+  locked?: boolean;
 }
 
 export interface PharmacyInventoryItem {
@@ -316,6 +328,20 @@ export interface Patient {
   checkedInAt?: string;
   checkedOutAt?: string;
   status: PatientStatus;
+  visitStatus?: PatientStatus;
+  pharmacyStatus?: PharmacyOrderStatus;
+  activeVisitId?: string;
+  assignedDoctorId?: string;
+  pharmacyOrder?: {
+    id: string;
+    visitId: string;
+    status: PharmacyOrderStatus;
+    locked: boolean;
+    sentAt: string;
+    dispensedAt?: string;
+    dispensedBy?: string;
+    items: PrescriptionItem[];
+  } | null;
   priority: PriorityLevel;
   appointmentType: AppointmentType;
   appointmentId?: string;
@@ -347,6 +373,11 @@ export interface Patient {
     referral?: ReferralDetails | null;
     discharge?: DischargeDetails | null;
     pharmacyNote?: PharmacyMedicineNote | null;
+    pharmacyLocked?: boolean;
+    pharmacySentAt?: string;
+    stockDeducted?: boolean;
+    dispensedAt?: string;
+    dispensedBy?: string;
     consultedAt: string;
     consultedBy: string;
   };

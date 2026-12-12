@@ -41,19 +41,34 @@ export const PatientPipelineView: React.FC = () => {
   );
 
   const doctorPatients = patients.filter(
-    (p) => p.status === 'IN_CONSULTATION'
+    (p) =>
+      p.status === 'IN_CONSULTATION' ||
+      p.status === 'REFERRED_WAITING' ||
+      p.status === 'LAB_REPORT_READY'
   );
 
   const dischargePatients = patients.filter(
-    (p) => p.status === 'DISCHARGED' || p.status === 'COMPLETED'
+    (p) =>
+      p.status === 'DISCHARGED' ||
+      p.status === 'CLINICAL_COMPLETE' ||
+      p.status === 'CHECKED_OUT' ||
+      p.status === 'COMPLETED'
   );
 
   const pharmacyPatients = patients.filter(
-    (p) => p.status === 'PHARMACY_PENDING' || p.status === 'PHARMACY_READY'
+    (p) =>
+      p.pharmacyStatus === 'PHARMACY_PENDING' ||
+      p.pharmacyStatus === 'PHARMACY_READY' ||
+      (!p.pharmacyStatus && (p.status === 'PHARMACY_PENDING' || p.status === 'PHARMACY_READY'))
   );
 
   const labPatients = patients.filter(
-    (p) => p.status === 'LAB_ORDERED' || p.status === 'LAB_PROCESSING' || p.status === 'LAB_COMPLETED'
+    (p) =>
+      p.status === 'IN_LAB' ||
+      p.status === 'LAB_ORDERED' ||
+      p.status === 'LAB_PROCESSING' ||
+      p.status === 'LAB_REPORT_READY' ||
+      p.status === 'LAB_COMPLETED'
   );
 
   const followUpPatients = patients.filter(

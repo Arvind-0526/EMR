@@ -29,16 +29,25 @@ import {
 
 export const Sidebar: React.FC = () => {
   const { effectiveRole, effectiveUser, currentRoute, navigate, logout } = useAuth();
-  const { patients, appointments, dueAppointmentAlerts } = useEMR();
+  const { patients, appointments, dueAppointmentAlerts, pharmacyInventory } = useEMR();
 
   // Counts for live badges
   const waitingForNurseCount = patients.filter((p) => p.status === 'WAITING_FOR_NURSE').length;
-  const waitingForDoctorCount = patients.filter((p) => p.status === 'WAITING_FOR_DOCTOR').length;
+  const waitingForDoctorCount = patients.filter(
+    (p) =>
+      p.status === 'WAITING_FOR_DOCTOR' ||
+      p.status === 'LAB_REPORT_READY' ||
+      p.status === 'LAB_COMPLETED' ||
+      p.status === 'REFERRED_WAITING'
+  ).length;
   const pharmacyPendingCount = patients.filter(
-    (p) => p.status === 'PHARMACY_PENDING' || p.status === 'PHARMACY_READY'
+    (p) =>
+      p.pharmacyStatus === 'PHARMACY_PENDING' ||
+      p.pharmacyStatus === 'PHARMACY_READY' ||
+      (!p.pharmacyStatus && (p.status === 'PHARMACY_PENDING' || p.status === 'PHARMACY_READY'))
   ).length;
   const labPendingCount = patients.filter(
-    (p) => p.status === 'LAB_ORDERED' || p.status === 'LAB_PROCESSING'
+    (p) => p.status === 'IN_LAB' || p.status === 'LAB_ORDERED' || p.status === 'LAB_PROCESSING'
   ).length;
   const inConsultCount = patients.filter((p) => p.status === 'IN_CONSULTATION').length;
 
@@ -243,7 +252,8 @@ export const Sidebar: React.FC = () => {
             path: '/admin/pharmacy-stock',
             label: 'Pharmacy Stock Import',
             icon: Pill,
-            badge: null,
+            badge: pharmacyInventory.length > 0 ? `${pharmacyInventory.length} Batch` : null,
+            badgeColor: 'bg-teal-100 text-teal-800',
           },
           {
             path: '/admin/login-events',

@@ -41,16 +41,45 @@ export const MainDashboard: React.FC = () => {
 
   // Metrics
   const totalPatients = patients.length;
-  const waitingPatients = patients.filter((p) => p.status === 'WAITING_FOR_NURSE' || p.status === 'WAITING_FOR_DOCTOR').length;
+  const waitingPatients = patients.filter(
+    (p) =>
+      p.status === 'WAITING_FOR_NURSE' ||
+      p.status === 'WAITING_FOR_DOCTOR' ||
+      p.status === 'LAB_REPORT_READY' ||
+      p.status === 'LAB_COMPLETED' ||
+      p.status === 'REFERRED_WAITING'
+  ).length;
   const inConsultation = patients.filter((p) => p.status === 'IN_CONSULTATION').length;
-  const completedToday = patients.filter((p) => p.status === 'DISCHARGED' || p.status === 'COMPLETED').length;
-  const labPending = patients.filter((p) => p.status === 'LAB_ORDERED' || p.status === 'LAB_PROCESSING').length;
-  const pharmacyPending = patients.filter((p) => p.status === 'PHARMACY_PENDING' || p.status === 'PHARMACY_READY').length;
+  const completedToday = patients.filter(
+    (p) =>
+      p.status === 'DISCHARGED' ||
+      p.status === 'CLINICAL_COMPLETE' ||
+      p.status === 'CHECKED_OUT' ||
+      p.status === 'COMPLETED'
+  ).length;
+  const labPending = patients.filter(
+    (p) =>
+      p.status === 'IN_LAB' ||
+      p.status === 'LAB_ORDERED' ||
+      p.status === 'LAB_PROCESSING'
+  ).length;
+  const pharmacyPending = patients.filter(
+    (p) =>
+      p.pharmacyStatus === 'PHARMACY_PENDING' ||
+      p.pharmacyStatus === 'PHARMACY_READY' ||
+      p.status === 'PHARMACY_PENDING' ||
+      p.status === 'PHARMACY_READY'
+  ).length;
   const followUps = patients.filter((p) => p.status === 'FOLLOW_UP_SCHEDULED').length;
 
   // Pipeline counts
   const stageRegistered = patients.filter((p) => p.status === 'REGISTERED' || p.status === 'WAITING_FOR_NURSE').length;
-  const stageNurse = patients.filter((p) => p.status === 'TRIAGE_IN_PROGRESS' || p.status === 'WAITING_FOR_DOCTOR').length;
+  const stageNurse = patients.filter(
+    (p) =>
+      p.status === 'TRIAGE_IN_PROGRESS' ||
+      p.status === 'WAITING_FOR_DOCTOR' ||
+      p.status === 'REFERRED_WAITING'
+  ).length;
   const stageDoctor = patients.filter((p) => p.status === 'IN_CONSULTATION').length;
   const stageServices = labPending + pharmacyPending;
   const stageDischarged = completedToday;

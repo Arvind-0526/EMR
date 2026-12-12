@@ -7,6 +7,7 @@ import {
   FileSpreadsheet,
   History,
   Package,
+  Plus,
   RefreshCw,
   Search,
   Upload,
@@ -53,6 +54,111 @@ export const PharmacyStockImportView: React.FC = () => {
     text: string;
   } | null>(null);
   const [inventorySearch, setInventorySearch] = useState('');
+  const [showAddBatchForm, setShowAddBatchForm] = useState(false);
+  const [batchForm, setBatchForm] = useState({
+    medicineCode: '',
+    medicineName: '',
+    genericName: '',
+    category: 'General',
+    unitType: 'strip',
+    batchNumber: '',
+    expiryDate: '',
+    addedStock: '',
+    buyingCost: '0.00',
+    retailPrice: '0.00',
+  });
+
+  const handlePrefillFromExisting = (inventoryId: string) => {
+    const found = pharmacyInventory.find((it) => it.id === inventoryId);
+    if (!found) return;
+    setBatchForm({
+      medicineCode: found.medicineCode,
+      medicineName: found.medicineName,
+      genericName: found.genericName || '',
+      category: found.category || 'General',
+      unitType: found.unitType || 'strip',
+      batchNumber: found.batchNumber,
+      expiryDate: found.expiryDate,
+      addedStock: '',
+      buyingCost: String(found.buyingCost ?? 0),
+      retailPrice: String(found.retailPrice ?? 0),
+    });
+  };
+
+  const handleAddBatchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const medCode = batchForm.medicineCode.trim();
+    const medName = batchForm.medicineName.trim();
+    const batchNum = batchForm.batchNumber.trim();
+    const expDate = batchForm.expiryDate.trim();
+    const qtyToAdd = Number(batchForm.addedStock);
+    const buying = Number(batchForm.buyingCost || 0);
+    const retail = Number(batchForm.retailPrice || 0);
+
+    if (!medCode || !medName || !batchNum || !expDate || !Number.isFinite(qtyToAdd) || qtyToAdd <= 0) {
+      setSyncMessage({
+        type: 'error',
+        text: 'Enter Medicine Code, Medicine Name, Batch Number, Expiry Date, and a positive quantity to add.',
+      });
+      return;
+    }
+
+    setIsSyncing(true);
+    setSyncMessage(null);
+    try {
+      const res = await syncPharmacyInventoryCsv({
+        filename: `manual_batch_${medCode}_${batchNum}.csv`,
+        uploadedBy: currentUser?.name || 'Business Admin',
+        snapshotDate: todayYmd,
+        syncMode: 'add',
+        totalRecords: 1,
+        validRecords: 1,
+        warningRecords: expDate < todayYmd ? 1 : 0,
+        rows: [
+          {
+            medicineCode: medCode,
+            medicineName: medName,
+            genericName: batchForm.genericName.trim(),
+            category: batchForm.category.trim() || 'General',
+            unitType: batchForm.unitType.trim() || 'strip',
+            batchNumber: batchNum,
+            expiryDate: expDate,
+            availableStock: Math.floor(qtyToAdd),
+            buyingCost: Number.isFinite(buying) && buying >= 0 ? buying : 0,
+            retailPrice: Number.isFinite(retail) && retail >= 0 ? retail : 0,
+            snapshotDate: todayYmd,
+          },
+        ],
+      });
+
+      if (res.success) {
+        setSyncMessage({
+          type: 'success',
+          text: `Added ${Math.floor(qtyToAdd)} ${batchForm.unitType.trim() || 'units'} to ${medName} (Batch ${batchNum}).`,
+        });
+        setShowAddBatchForm(false);
+        setBatchForm({
+          medicineCode: '',
+          medicineName: '',
+          genericName: '',
+          category: 'General',
+          unitType: 'strip',
+          batchNumber: '',
+          expiryDate: '',
+          addedStock: '',
+          buyingCost: '0.00',
+          retailPrice: '0.00',
+        });
+      }
+    } catch (err) {
+      setSyncMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to add medication batch.',
+      });
+    } finally {
+      setIsSyncing(false);
+    }
+  };
 
   const handleFileSelected = async (file: File | null) => {
     if (!file) return;
@@ -207,6 +313,113 @@ export const PharmacyStockImportView: React.FC = () => {
     return { activeBatches, outOfStock, expired, totalUnits };
   }, [pharmacyInventory, todayYmd]);
 
+  const renderLiveStockTable = () => (
+    <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+      <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="flex items-center gap-2 text-sm font-bold text-slate-800">
+          <Database className="w-4 h-4 text-teal-600" />
+          Current Stock Levels (`pharmacy_inventory`)
+        </div>
+        <div className="relative w-full sm:w-72">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={inventorySearch}
+            onChange={(e) => setInventorySearch(e.target.value)}
+            placeholder="Search medicine, code, or batch..."
+            className="w-full pl-9 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500"
+          />
+        </div>
+      </div>
+
+      <div className="overflow-x-auto">
+        <table className="w-full text-left border-collapse">
+          <thead>
+            <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              <th className="py-2.5 px-3">Code &amp; Medicine</th>
+              <th className="py-2.5 px-3">Generic / Category</th>
+              <th className="py-2.5 px-3">Batch &amp; Expiry</th>
+              <th className="py-2.5 px-3 text-right">Available Stock</th>
+              <th className="py-2.5 px-3 text-right">Buying Cost</th>
+              <th className="py-2.5 px-3 text-right">Retail Price</th>
+              <th className="py-2.5 px-3">1st Unit Rule Preview</th>
+              <th className="py-2.5 px-3">Snapshot Date</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100 text-xs">
+            {filteredSnapshot.length === 0 ? (
+              <tr>
+                <td colSpan={8} className="py-10 text-center text-slate-500">
+                  No synced pharmacy stock records found. Upload a daily CSV snapshot or add a medication batch to populate stock.
+                </td>
+              </tr>
+            ) : (
+              filteredSnapshot.map((item) => {
+                const isExpired = item.expiryDate < todayYmd;
+                const isOut = item.availableStock <= 0;
+                const isLow = !isOut && item.availableStock <= 10;
+                const firstUnitRule = previewCandidateEligibility(item.buyingCost, 2.0);
+                return (
+                  <tr key={item.id} className="hover:bg-slate-50/80">
+                    <td className="py-2.5 px-3">
+                      <div className="font-semibold text-slate-900">{item.medicineName}</div>
+                      <div className="text-[11px] font-mono text-slate-500">{item.medicineCode}</div>
+                    </td>
+                    <td className="py-2.5 px-3 text-slate-700">
+                      <div>{item.genericName || '-'}</div>
+                      <div className="text-[11px] text-slate-400">{item.category || '-'}</div>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="font-mono text-slate-800">{item.batchNumber}</div>
+                      <div
+                        className={`text-[11px] ${
+                          isExpired ? 'text-rose-600 font-semibold' : 'text-slate-500'
+                        }`}
+                      >
+                        Exp: {item.expiryDate} {isExpired ? '(EXPIRED)' : ''}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-semibold">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] ${
+                          isOut
+                            ? 'bg-rose-100 text-rose-700'
+                            : isLow
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-emerald-100 text-emerald-700'
+                        }`}
+                      >
+                        {item.availableStock} {item.unitType}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono text-slate-700">
+                      {formatUsd(item.buyingCost)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-slate-900">
+                      {formatUsd(item.retailPrice)}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <span
+                        className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                          firstUnitRule === 'FREE ($2.00 Rule)'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {firstUnitRule}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-slate-600">{item.snapshotDate}</td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+
   return (
     <div className="p-4 md:p-6 space-y-6 max-w-7xl mx-auto">
       {/* Page Header */}
@@ -225,7 +438,15 @@ export const PharmacyStockImportView: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowAddBatchForm((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition-colors shadow-sm"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add Medication Batch
+          </button>
           <button
             type="button"
             onClick={handleDownloadTemplate}
@@ -236,6 +457,185 @@ export const PharmacyStockImportView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Live Stock Summary Metrics (Always Visible) */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+          <div className="text-xs font-medium text-slate-500">Active Non-Expired Batches</div>
+          <div className="text-2xl font-bold text-emerald-600 mt-1">{snapshotMetrics.activeBatches}</div>
+        </div>
+        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+          <div className="text-xs font-medium text-slate-500">Total Sellable Units</div>
+          <div className="text-2xl font-bold text-slate-900 mt-1">{snapshotMetrics.totalUnits}</div>
+        </div>
+        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+          <div className="text-xs font-medium text-slate-500">Out of Stock Batches</div>
+          <div className="text-2xl font-bold text-amber-600 mt-1">{snapshotMetrics.outOfStock}</div>
+        </div>
+        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+          <div className="text-xs font-medium text-slate-500">Expired Batches</div>
+          <div className="text-2xl font-bold text-rose-600 mt-1">{snapshotMetrics.expired}</div>
+        </div>
+      </div>
+
+      {/* Inline Add Medication Batch Form */}
+      {showAddBatchForm && (
+        <form
+          onSubmit={handleAddBatchSubmit}
+          className="bg-white rounded-xl border border-teal-200 shadow-sm p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">Add Medication Batch Stock</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Adding a matching <code className="text-slate-700 bg-slate-100 px-1 rounded">medicine_code + batch_number</code> automatically adds the entered quantity to current stock.
+              </p>
+            </div>
+            {pharmacyInventory.length > 0 && (
+              <select
+                defaultValue=""
+                onChange={(e) => handlePrefillFromExisting(e.target.value)}
+                className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50 text-slate-700 outline-none focus:border-teal-500"
+              >
+                <option value="">Prefill from existing batch...</option>
+                {pharmacyInventory.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.medicineName} ({item.batchNumber} · {item.availableStock} {item.unitType})
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Medicine Code *</label>
+              <input
+                type="text"
+                required
+                value={batchForm.medicineCode}
+                onChange={(e) => setBatchForm((p) => ({ ...p, medicineCode: e.target.value }))}
+                placeholder="e.g. AMOX500"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg outline-none focus:border-teal-600"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Medicine Name *</label>
+              <input
+                type="text"
+                required
+                value={batchForm.medicineName}
+                onChange={(e) => setBatchForm((p) => ({ ...p, medicineName: e.target.value }))}
+                placeholder="e.g. Amoxicillin 500mg"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg outline-none focus:border-teal-600"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Batch Number *</label>
+              <input
+                type="text"
+                required
+                value={batchForm.batchNumber}
+                onChange={(e) => setBatchForm((p) => ({ ...p, batchNumber: e.target.value }))}
+                placeholder="e.g. B-2612-04"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg outline-none focus:border-teal-600"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Expiry Date *</label>
+              <input
+                type="date"
+                required
+                value={batchForm.expiryDate}
+                onChange={(e) => setBatchForm((p) => ({ ...p, expiryDate: e.target.value }))}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg outline-none focus:border-teal-600"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Quantity to Add *</label>
+              <input
+                type="number"
+                min={1}
+                step={1}
+                required
+                value={batchForm.addedStock}
+                onChange={(e) => setBatchForm((p) => ({ ...p, addedStock: e.target.value }))}
+                placeholder="e.g. 50"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg outline-none focus:border-teal-600 font-semibold"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Generic Name</label>
+              <input
+                type="text"
+                value={batchForm.genericName}
+                onChange={(e) => setBatchForm((p) => ({ ...p, genericName: e.target.value }))}
+                placeholder="e.g. Amoxicillin"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg outline-none focus:border-teal-600"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Category</label>
+              <input
+                type="text"
+                value={batchForm.category}
+                onChange={(e) => setBatchForm((p) => ({ ...p, category: e.target.value }))}
+                placeholder="General"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg outline-none focus:border-teal-600"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Unit Type</label>
+              <input
+                type="text"
+                value={batchForm.unitType}
+                onChange={(e) => setBatchForm((p) => ({ ...p, unitType: e.target.value }))}
+                placeholder="strip / tablets"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg outline-none focus:border-teal-600"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Buying Cost ($)</label>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={batchForm.buyingCost}
+                onChange={(e) => setBatchForm((p) => ({ ...p, buyingCost: e.target.value }))}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg outline-none focus:border-teal-600"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">Retail Price ($)</label>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={batchForm.retailPrice}
+                onChange={(e) => setBatchForm((p) => ({ ...p, retailPrice: e.target.value }))}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg outline-none focus:border-teal-600"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => setShowAddBatchForm(false)}
+              className="px-3 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isSyncing}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 disabled:opacity-60 rounded-lg"
+            >
+              {isSyncing ? 'Saving...' : 'Save & Add Batch Stock'}
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* Sync Banner */}
       {syncMessage && (
@@ -304,7 +704,7 @@ export const PharmacyStockImportView: React.FC = () => {
               <div>
                 <h2 className="text-sm font-bold text-slate-800">Upload Daily Billing CSV</h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Sets each medicine&apos;s stock and pricing to the exact values in your CSV report (never adds onto prior day stock).
+                  Sets each medicine&apos;s stock and pricing from your CSV report (or use Add Medication Batch above to add stock onto existing batches).
                 </p>
               </div>
               <span className="text-xs font-medium text-slate-500">
@@ -621,135 +1021,15 @@ export const PharmacyStockImportView: React.FC = () => {
               )}
             </div>
           )}
+
+          {renderLiveStockTable()}
         </div>
       )}
 
       {/* TAB 2: SYNCED STOCK SNAPSHOT */}
       {activeTab === 'snapshot' && (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-              <div className="text-xs font-medium text-slate-500">Active Non-Expired Batches</div>
-              <div className="text-2xl font-bold text-emerald-600 mt-1">{snapshotMetrics.activeBatches}</div>
-            </div>
-            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-              <div className="text-xs font-medium text-slate-500">Total Sellable Units</div>
-              <div className="text-2xl font-bold text-slate-900 mt-1">{snapshotMetrics.totalUnits}</div>
-            </div>
-            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-              <div className="text-xs font-medium text-slate-500">Out of Stock Batches</div>
-              <div className="text-2xl font-bold text-amber-600 mt-1">{snapshotMetrics.outOfStock}</div>
-            </div>
-            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-              <div className="text-xs font-medium text-slate-500">Expired Batches</div>
-              <div className="text-2xl font-bold text-rose-600 mt-1">{snapshotMetrics.expired}</div>
-            </div>
-          </div>
-
-          <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-            <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              <div className="flex items-center gap-2 text-sm font-bold text-slate-800">
-                <Database className="w-4 h-4 text-teal-600" />
-                Live Pharmacy Inventory (`pharmacy_inventory`)
-              </div>
-              <div className="relative w-full sm:w-72">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={inventorySearch}
-                  onChange={(e) => setInventorySearch(e.target.value)}
-                  placeholder="Search medicine, code, or batch..."
-                  className="w-full pl-9 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500"
-                />
-              </div>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                    <th className="py-2.5 px-3">Code & Medicine</th>
-                    <th className="py-2.5 px-3">Generic / Category</th>
-                    <th className="py-2.5 px-3">Batch & Expiry</th>
-                    <th className="py-2.5 px-3 text-right">Available Stock</th>
-                    <th className="py-2.5 px-3 text-right">Buying Cost</th>
-                    <th className="py-2.5 px-3 text-right">Retail Price</th>
-                    <th className="py-2.5 px-3">1st Unit Rule Preview</th>
-                    <th className="py-2.5 px-3">Snapshot Date</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-xs">
-                  {filteredSnapshot.length === 0 ? (
-                    <tr>
-                      <td colSpan={8} className="py-10 text-center text-slate-500">
-                        No synced pharmacy stock records found. Upload a daily CSV snapshot to populate stock.
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredSnapshot.map((item) => {
-                      const isExpired = item.expiryDate < todayYmd;
-                      const isOut = item.availableStock <= 0;
-                      const isLow = !isOut && item.availableStock <= 10;
-                      const firstUnitRule = previewCandidateEligibility(item.buyingCost, 2.0);
-                      return (
-                        <tr key={item.id} className="hover:bg-slate-50/80">
-                          <td className="py-2.5 px-3">
-                            <div className="font-semibold text-slate-900">{item.medicineName}</div>
-                            <div className="text-[11px] font-mono text-slate-500">{item.medicineCode}</div>
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-700">
-                            <div>{item.genericName || '-'}</div>
-                            <div className="text-[11px] text-slate-400">{item.category || '-'}</div>
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <div className="font-mono text-slate-800">{item.batchNumber}</div>
-                            <div
-                              className={`text-[11px] ${
-                                isExpired ? 'text-rose-600 font-semibold' : 'text-slate-500'
-                              }`}
-                            >
-                              Exp: {item.expiryDate} {isExpired ? '(EXPIRED)' : ''}
-                            </div>
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-semibold">
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[11px] ${
-                                isOut
-                                  ? 'bg-rose-100 text-rose-700'
-                                  : isLow
-                                  ? 'bg-amber-100 text-amber-800'
-                                  : 'bg-emerald-100 text-emerald-700'
-                              }`}
-                            >
-                              {item.availableStock} {item.unitType}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-slate-700">
-                            {formatUsd(item.buyingCost)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-slate-900">
-                            {formatUsd(item.retailPrice)}
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <span
-                              className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                                firstUnitRule === 'FREE ($2.00 Rule)'
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : 'bg-slate-100 text-slate-700'
-                              }`}
-                            >
-                              {firstUnitRule}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 font-mono text-slate-600">{item.snapshotDate}</td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          {renderLiveStockTable()}
         </div>
       )}
 

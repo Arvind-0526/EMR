@@ -23,6 +23,7 @@ import { MEDICINES_DATA, MedicinePreset } from '../../data/medicines';
 import {
   DoctorPrescriptionFavorite,
   PharmacyInventoryItem,
+  PharmacyOrderStatus,
   PrescriptionItem,
 } from '../../types/emr';
 import {
@@ -57,6 +58,9 @@ interface DoctorPrescriptionSubTabProps {
   hospitalId?: string;
   pharmacyInventory?: PharmacyInventoryItem[];
   todayYmd?: string;
+  isAlreadyDispensed?: boolean;
+  isPharmacyLocked?: boolean;
+  pharmacyStatus?: PharmacyOrderStatus;
   onSaveFavorite: (
     fav: Omit<DoctorPrescriptionFavorite, 'id' | 'createdAt' | 'updatedAt'> & {
       id?: string;
@@ -188,6 +192,9 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
   hospitalId,
   pharmacyInventory = [],
   todayYmd,
+  isAlreadyDispensed = false,
+  isPharmacyLocked = false,
+  pharmacyStatus = 'NONE',
   onSaveFavorite,
   onDeleteFavorite,
   onSaveDraft,
@@ -292,16 +299,31 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
     );
   }, [prescriptions, groupedInventory]);
 
-  // Cumulative batch usage map so multiple Rx cards targeting the same batch are totaled
+  // Cumulative batch usage map so multiple Rx cards targeting the same batch are totaled and reflected live
   const batchUsageTotals = useMemo(() => {
     const map = new Map<string, number>();
+    if (isAlreadyDispensed) return map;
     prescriptions.forEach((rx) => {
-      if (!rx.medicineCode || !rx.batchNumber) return;
-      const key = `${rx.medicineCode}::${rx.batchNumber}`;
-      map.set(key, (map.get(key) || 0) + parsePrescribedUnitCount(rx));
+      const matchedGroup = groupedInventory.find(
+        (g) =>
+          (rx.medicineCode && g.medicineCode === rx.medicineCode) ||
+          g.medicineName.toLowerCase() === rx.medicine.trim().toLowerCase()
+      );
+      const batch = matchedGroup
+        ? matchedGroup.allBatches.find((b) => b.batchNumber === rx.batchNumber) ||
+          matchedGroup.bestBatch ||
+          matchedGroup.allBatches[0]
+        : undefined;
+      const medCode = batch?.medicineCode || rx.medicineCode;
+      const batchNum = batch?.batchNumber || rx.batchNumber;
+      if (!medCode || !batchNum) return;
+      const key = `${medCode.trim().toLowerCase()}::${batchNum.trim().toLowerCase()}`;
+      const raw = parsePrescribedUnitCount(rx);
+      const used = Number.isInteger(raw) ? raw : Math.ceil(raw);
+      map.set(key, (map.get(key) || 0) + used);
     });
     return map;
-  }, [prescriptions]);
+  }, [prescriptions, groupedInventory, isAlreadyDispensed]);
 
   const inventoryStockViolationCount = useMemo(() => {
     let violations = 0;
@@ -319,14 +341,14 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
         violations += 1;
         return;
       }
-      const key = `${batch.medicineCode}::${batch.batchNumber}`;
+      const key = `${batch.medicineCode.trim().toLowerCase()}::${batch.batchNumber.trim().toLowerCase()}`;
       const used = batchUsageTotals.get(key) ?? parsePrescribedUnitCount(rx);
-      if (batch.expiryDate < resolvedTodayYmd || batch.availableStock <= 0 || used > batch.availableStock) {
+      if (batch.expiryDate < resolvedTodayYmd || batch.availableStock <= 0 || (!isAlreadyDispensed && used > batch.availableStock)) {
         violations += 1;
       }
     });
     return violations;
-  }, [prescriptions, groupedInventory, batchUsageTotals, resolvedTodayYmd]);
+  }, [prescriptions, groupedInventory, batchUsageTotals, resolvedTodayYmd, isAlreadyDispensed]);
 
   const filteredFavorites = useMemo(() => {
     const q = favSearchQuery.trim().toLowerCase();
@@ -434,6 +456,7 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
     allowDuplicate = false,
     explicitInventoryGroup?: GroupedMedicineInventory
   ) => {
+    if (isPharmacyLocked) return;
     const trimmed = medName.trim();
     if (!trimmed) return;
 
@@ -478,6 +501,7 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
   };
 
   const handleSelectBatchForRx = (id: string, batch: PharmacyInventoryItem) => {
+    if (isPharmacyLocked) return;
     onChangePrescriptions((prev) =>
       prev.map((rx) =>
         rx.id === id
@@ -501,6 +525,7 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
     field: keyof PrescriptionItem,
     value: string | boolean
   ) => {
+    if (isPharmacyLocked) return;
     onChangePrescriptions((prev) =>
       prev.map((rx) => {
         if (rx.id !== id) return rx;
@@ -554,6 +579,7 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
   };
 
   const handleResetAutoQuantity = (id: string) => {
+    if (isPharmacyLocked) return;
     onChangePrescriptions((prev) =>
       prev.map((rx) => {
         if (rx.id !== id) return rx;
@@ -577,10 +603,12 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
   };
 
   const handleRemoveMedicine = (id: string) => {
+    if (isPharmacyLocked) return;
     onChangePrescriptions((prev) => prev.filter((rx) => rx.id !== id));
   };
 
   const handleMoveMedicine = (index: number, direction: -1 | 1) => {
+    if (isPharmacyLocked) return;
     onChangePrescriptions((prev) => {
       const target = index + direction;
       if (target < 0 || target >= prev.length) return prev;
@@ -643,6 +671,7 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
   };
 
   const handleApplyFavorite = (fav: DoctorPrescriptionFavorite) => {
+    if (isPharmacyLocked) return;
     let addedCount = 0;
     let skippedCount = 0;
 
@@ -737,14 +766,33 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
 
             <button
               type="button"
+              disabled={isPharmacyLocked}
               onClick={onSendToPharmacy}
-              className="px-3.5 py-1.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold rounded-xl inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="px-3.5 py-1.5 bg-teal-700 hover:bg-teal-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl inline-flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" />
-              <span>Send to Pharmacy</span>
+              <span>
+                {isPharmacyLocked
+                  ? pharmacyStatus === 'DISPENSED'
+                    ? 'Dispensed (Locked)'
+                    : 'Sent to Pharmacy (Locked)'
+                  : 'Send to Pharmacy'}
+              </span>
             </button>
           </div>
         </div>
+
+        {isPharmacyLocked && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-teal-50 border border-teal-200 text-xs text-teal-900 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <strong>Prescription Locked &amp; Sent to Pharmacy ({pharmacyStatus.replace(/_/g, ' ')}):</strong>{' '}
+              Items are persisted in Pharmacy Orders and protected from being overwritten or cleared on discharge.
+            </div>
+            <span className="px-2 py-0.5 rounded-full bg-teal-700 text-white text-[10px] font-bold uppercase tracking-wide">
+              {pharmacyStatus.replace(/_/g, ' ')}
+            </span>
+          </div>
+        )}
 
         {/* Full-Width Medicine Search Input */}
         <div className="relative">
@@ -752,15 +800,18 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
+              disabled={isPharmacyLocked}
               value={medSearchQuery}
-              onFocus={() => setShowMedDropdown(true)}
+              onFocus={() => !isPharmacyLocked && setShowMedDropdown(true)}
               onBlur={() => setTimeout(() => setShowMedDropdown(false), 180)}
               onChange={(e) => {
+                if (isPharmacyLocked) return;
                 setMedSearchQuery(e.target.value);
                 setShowMedDropdown(true);
                 setDuplicateWarning(null);
               }}
               onKeyDown={(e) => {
+                if (isPharmacyLocked) return;
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   if (matchingInventoryGroups.length === 1 && matchingInventoryGroups[0].totalAvailableStock > 0) {
@@ -777,9 +828,13 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
                   }
                 }
               }}
-              placeholder="Type medicine name, generic, or code (live stock & $2.00 eligibility shown)..."
+              placeholder={
+                isPharmacyLocked
+                  ? 'Prescription locked after sending to Pharmacy (items cannot be modified).'
+                  : 'Type medicine name, generic, or code (live stock & $2.00 eligibility shown)...'
+              }
               aria-label="Search medicine catalog"
-              className="w-full pl-9 pr-3 py-2.5 text-xs bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 outline-none focus:border-teal-600"
+              className="w-full pl-9 pr-3 py-2.5 text-xs bg-white disabled:bg-slate-100 disabled:text-slate-500 border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 outline-none focus:border-teal-600"
             />
           </div>
           <p className="text-[11px] text-slate-500 mt-1">
@@ -796,10 +851,25 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
               )}
 
               {matchingInventoryGroups.map((group) => {
-                const best = group.bestBatch || group.allBatches[0];
+                const best =
+                  group.allBatches.find((b) => {
+                    if (b.expiryDate < resolvedTodayYmd || b.availableStock <= 0) return false;
+                    const k = `${b.medicineCode.trim().toLowerCase()}::${b.batchNumber.trim().toLowerCase()}`;
+                    return b.availableStock - (batchUsageTotals.get(k) || 0) > 0;
+                  }) ||
+                  group.bestBatch ||
+                  group.allBatches[0];
+                const liveGroupRemainingStock = group.allBatches
+                  .filter((b) => b.expiryDate >= resolvedTodayYmd && b.availableStock > 0)
+                  .reduce((acc, b) => {
+                    const k = `${b.medicineCode.trim().toLowerCase()}::${b.batchNumber.trim().toLowerCase()}`;
+                    const used = batchUsageTotals.get(k) || 0;
+                    return acc + Math.max(0, b.availableStock - used);
+                  }, 0);
                 const isExpiredOnly = !best || best.expiryDate < resolvedTodayYmd;
-                const isOutOfStock = group.totalAvailableStock <= 0 || !best || best.availableStock <= 0;
-                const isLowStock = !isOutOfStock && group.totalAvailableStock <= 10;
+                const isBaseOutOfStock = group.totalAvailableStock <= 0 || !best || best.availableStock <= 0;
+                const isOutOfStock = isBaseOutOfStock || liveGroupRemainingStock <= 0;
+                const isLowStock = !isOutOfStock && liveGroupRemainingStock <= 10;
                 const candidateTag = best
                   ? previewCandidateEligibility(best.buyingCost, pricingSummary.remainingFreeQuota)
                   : 'FULL PRICE';
@@ -858,9 +928,11 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
                         >
                           {isExpiredOnly
                             ? 'Expired Batch'
-                            : isOutOfStock
+                            : isBaseOutOfStock
                             ? `0 ${group.unitType} (Out)`
-                            : `${group.totalAvailableStock} ${group.unitType}${isLowStock ? ' · Low' : ''}`}
+                            : isOutOfStock
+                            ? `0 ${group.unitType} (In Rx)`
+                            : `${liveGroupRemainingStock} ${group.unitType}${isLowStock ? ' · Low' : ''}`}
                         </span>
                       </div>
                       {best && (
@@ -1188,14 +1260,19 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
                 matchedGroup?.allBatches[0];
               const linePricing = pricingSummary.lines[rxIdx];
               const prescribedUnits = parsePrescribedUnitCount(rx);
-              const batchKey = activeBatch ? `${activeBatch.medicineCode}::${activeBatch.batchNumber}` : '';
+              const batchKey = activeBatch
+                ? `${activeBatch.medicineCode.trim().toLowerCase()}::${activeBatch.batchNumber.trim().toLowerCase()}`
+                : '';
               const totalBatchRequested = batchKey
                 ? batchUsageTotals.get(batchKey) ?? prescribedUnits
                 : prescribedUnits;
+              const remainingActiveBatchStock = activeBatch
+                ? Math.max(0, activeBatch.availableStock - (isAlreadyDispensed ? 0 : totalBatchRequested))
+                : 0;
               const isBatchExpired = Boolean(activeBatch && activeBatch.expiryDate < resolvedTodayYmd);
               const isBatchOutOfStock = Boolean(activeBatch && activeBatch.availableStock <= 0);
               const isExceedingStock = Boolean(
-                activeBatch && !isBatchOutOfStock && totalBatchRequested > activeBatch.availableStock
+                !isAlreadyDispensed && activeBatch && !isBatchOutOfStock && totalBatchRequested > activeBatch.availableStock
               );
 
               return (
@@ -1234,7 +1311,7 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
-                      {prescriptions.length > 1 && (
+                      {!isPharmacyLocked && prescriptions.length > 1 && (
                         <>
                           <button
                             type="button"
@@ -1264,14 +1341,16 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
                       >
                         <Star className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveMedicine(rx.id)}
-                        className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
-                        title="Delete medicine"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {!isPharmacyLocked && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveMedicine(rx.id)}
+                          className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
+                          title="Delete medicine"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -1423,23 +1502,28 @@ export const DoctorPrescriptionSubTab: React.FC<DoctorPrescriptionSubTabProps> =
                             }}
                             className="px-2 py-0.5 bg-white border border-slate-300 rounded text-[11px] font-mono text-slate-800 outline-none focus:border-teal-600"
                           >
-                            {(matchedGroup?.allBatches || [activeBatch]).map((b) => (
-                              <option key={b.batchNumber} value={b.batchNumber}>
-                                {b.batchNumber} (Exp {b.expiryDate} · {b.availableStock} {b.unitType})
-                              </option>
-                            ))}
+                            {(matchedGroup?.allBatches || [activeBatch]).map((b) => {
+                              const bKey = `${b.medicineCode.trim().toLowerCase()}::${b.batchNumber.trim().toLowerCase()}`;
+                              const bUsed = isAlreadyDispensed ? 0 : batchUsageTotals.get(bKey) || 0;
+                              const bRemaining = Math.max(0, b.availableStock - bUsed);
+                              return (
+                                <option key={b.batchNumber} value={b.batchNumber}>
+                                  {b.batchNumber} (Exp {b.expiryDate} · {bRemaining} {b.unitType})
+                                </option>
+                              );
+                            })}
                           </select>
 
                           <span
                             className={`px-2 py-0.5 rounded-full font-semibold ${
                               isBatchExpired || isBatchOutOfStock || isExceedingStock
                                 ? 'bg-rose-100 text-rose-700'
-                                : activeBatch.availableStock <= 10
+                                : remainingActiveBatchStock <= 10
                                 ? 'bg-amber-100 text-amber-800'
                                 : 'bg-emerald-100 text-emerald-700'
                             }`}
                           >
-                            Stock: {activeBatch.availableStock} {activeBatch.unitType} · Billing {prescribedUnits} {activeBatch.unitType}
+                            Stock: {remainingActiveBatchStock} {activeBatch.unitType} · Billing {prescribedUnits} {activeBatch.unitType}
                           </span>
                         </div>
 

@@ -15,6 +15,7 @@ type QueueFilterKey = 'ALL_WAITING' | 'URGENT' | 'FOLLOW_UPS' | 'COMPLETED_TODAY
 
 interface DoctorQueueTabProps {
   patients: Patient[];
+  doctorId?: string;
   doctorName?: string;
   filterMyPatientsOnly: boolean;
   onToggleMyPatients: (mineOnly: boolean) => void;
@@ -25,11 +26,15 @@ interface DoctorQueueTabProps {
 const WAITING_DOCTOR_STATUSES: Patient['status'][] = [
   'WAITING_FOR_DOCTOR',
   'IN_CONSULTATION',
+  'LAB_REPORT_READY',
   'LAB_COMPLETED',
+  'REFERRED_WAITING',
 ];
 
 const COMPLETED_TODAY_STATUSES: Patient['status'][] = [
   'DISCHARGED',
+  'CLINICAL_COMPLETE',
+  'CHECKED_OUT',
   'COMPLETED',
   'PHARMACY_PENDING',
   'PHARMACY_READY',
@@ -42,14 +47,20 @@ const getQueueBadge = (status: Patient['status']): { label: string; cls: string 
       return { label: 'Ready for Doctor', cls: 'bg-sky-50 text-sky-700 border-sky-200' };
     case 'IN_CONSULTATION':
       return { label: 'In Consultation', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' };
+    case 'LAB_REPORT_READY':
     case 'LAB_COMPLETED':
-      return { label: 'Lab Return', cls: 'bg-amber-50 text-amber-800 border-amber-200' };
+      return { label: 'Lab Report Ready', cls: 'bg-amber-50 text-amber-800 border-amber-200' };
+    case 'REFERRED_WAITING':
+      return { label: 'Referred Waiting', cls: 'bg-purple-50 text-purple-700 border-purple-200' };
+    case 'IN_LAB':
     case 'LAB_ORDERED':
     case 'LAB_PROCESSING':
-      return { label: 'Lab Pending', cls: 'bg-teal-50 text-teal-700 border-teal-200' };
+      return { label: 'In Lab', cls: 'bg-teal-50 text-teal-700 border-teal-200' };
     case 'PHARMACY_PENDING':
     case 'PHARMACY_READY':
     case 'DISCHARGED':
+    case 'CLINICAL_COMPLETE':
+    case 'CHECKED_OUT':
     case 'COMPLETED':
       return { label: 'Seen / Completed', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
     case 'FOLLOW_UP_SCHEDULED':
@@ -91,6 +102,7 @@ const getVitalsSummaryBadge = (p: Patient): { label: string; isAlert: boolean; c
 
 export const DoctorQueueTab: React.FC<DoctorQueueTabProps> = ({
   patients,
+  doctorId,
   doctorName,
   filterMyPatientsOnly,
   onToggleMyPatients,
@@ -102,18 +114,39 @@ export const DoctorQueueTab: React.FC<DoctorQueueTabProps> = ({
 
   // Scope patients to the signed-in doctor when filterMyPatientsOnly is enabled
   const scopedList = useMemo(() => {
-    if (!filterMyPatientsOnly || !doctorName) return patients;
-    const normalized = doctorName.trim().toLowerCase();
-    return patients.filter((p) => (p.doctor || '').trim().toLowerCase() === normalized);
-  }, [patients, filterMyPatientsOnly, doctorName]);
+    if (!filterMyPatientsOnly || (!doctorName && !doctorId)) return patients;
+    const normalized = (doctorName || '').trim().toLowerCase();
+    return patients.filter((p) => {
+      if (doctorId && p.assignedDoctorId && p.assignedDoctorId === doctorId) {
+        return true;
+      }
+      if (normalized && (p.doctor || '').trim().toLowerCase() === normalized) {
+        return true;
+      }
+      return false;
+    });
+  }, [patients, filterMyPatientsOnly, doctorName, doctorId]);
 
-  const waitingPatients = useMemo(
-    () => scopedList.filter((p) => WAITING_DOCTOR_STATUSES.includes(p.status)),
-    [scopedList]
-  );
+  const waitingPatients = useMemo(() => {
+    const filtered = scopedList.filter((p) => {
+      const effectiveVisitStatus = p.visitStatus || p.status;
+      return (
+        WAITING_DOCTOR_STATUSES.includes(p.status) &&
+        !COMPLETED_TODAY_STATUSES.includes(effectiveVisitStatus) &&
+        effectiveVisitStatus !== 'IN_LAB'
+      );
+    });
+    const priorityRank = (p: Patient): number => {
+      if (p.status === 'LAB_REPORT_READY' || p.status === 'LAB_COMPLETED') return 0;
+      if (p.status === 'REFERRED_WAITING') return 1;
+      if (p.status === 'IN_CONSULTATION') return 2;
+      return 3;
+    };
+    return [...filtered].sort((a, b) => priorityRank(a) - priorityRank(b));
+  }, [scopedList]);
 
   const seenTodayCount = useMemo(
-    () => scopedList.filter((p) => COMPLETED_TODAY_STATUSES.includes(p.status)).length,
+    () => scopedList.filter((p) => COMPLETED_TODAY_STATUSES.includes(p.visitStatus || p.status)).length,
     [scopedList]
   );
 
@@ -121,6 +154,7 @@ export const DoctorQueueTab: React.FC<DoctorQueueTabProps> = ({
     () =>
       scopedList.filter(
         (p) =>
+          p.status === 'LAB_REPORT_READY' ||
           p.status === 'LAB_COMPLETED' ||
           Boolean(p.consultation?.labOrders?.some((l) => l.status === 'Completed'))
       ).length,
@@ -291,12 +325,16 @@ export const DoctorQueueTab: React.FC<DoctorQueueTabProps> = ({
             const allergies = pat.vitals?.allergies || [];
             const hasDrugAllergy =
               allergies.length > 0 && !(allergies.length === 1 && allergies[0] === 'NKDA');
-            const isLabReturn = pat.status === 'LAB_COMPLETED';
+            const isLabReturn =
+              pat.status === 'LAB_REPORT_READY' || pat.status === 'LAB_COMPLETED';
+            const isReferredWaiting = pat.status === 'REFERRED_WAITING';
             const leftBorderCls =
               pat.priority === 'Urgent' || vitalsBadge.isAlert
                 ? 'border-l-rose-500'
                 : isLabReturn
                 ? 'border-l-amber-500'
+                : isReferredWaiting
+                ? 'border-l-purple-500'
                 : 'border-l-teal-600';
             const nurseNoteText =
               pat.vitals?.nurseNotes ||
@@ -345,6 +383,16 @@ export const DoctorQueueTab: React.FC<DoctorQueueTabProps> = ({
                       ? pat.symptoms.join(', ')
                       : pat.consultation?.chiefComplaint || 'General assessment'}
                   </div>
+
+                  {isReferredWaiting && pat.consultation?.referral && (
+                    <div className="text-[11px] bg-purple-50 border border-purple-200/80 text-purple-900 rounded-lg px-2 py-1 leading-snug">
+                      <strong>Referred to {pat.consultation.referral.department}:</strong>{' '}
+                      {pat.consultation.referral.reasons?.join(', ') || 'Specialist evaluation'}
+                      {pat.consultation.referral.notes
+                        ? ` — ${pat.consultation.referral.notes}`
+                        : ''}
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                     <span
@@ -409,9 +457,11 @@ export const DoctorQueueTab: React.FC<DoctorQueueTabProps> = ({
                     onClick={() => onStartConsultation(pat)}
                     className="px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    {pat.status === 'IN_CONSULTATION'
+                    {pat.status === 'IN_CONSULTATION' ||
+                    pat.status === 'LAB_REPORT_READY' ||
+                    pat.status === 'LAB_COMPLETED'
                       ? 'Continue Consultation'
-                      : COMPLETED_TODAY_STATUSES.includes(pat.status)
+                      : COMPLETED_TODAY_STATUSES.includes(pat.visitStatus || pat.status)
                       ? 'Open Record'
                       : 'Start Consultation'}
                   </button>

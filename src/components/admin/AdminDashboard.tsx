@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useAuth } from '../../store/authContext';
 import { useEMR } from '../../store/emrContext';
 import { useAdmin } from '../../store/adminContext';
+import { getHospitalDateTimeParts } from '../../utils/timezone';
 import { UserRole, HOSPITAL_STAFF_ROLES, ADMIN_STAFF_ROLES, getRoleDisplayLabel } from '../../types/auth';
 import { AddUserModal } from './AddUserModal';
 import { HostingerHostingGuideModal } from './HostingerHostingGuideModal';
@@ -33,8 +34,17 @@ import {
 
 export const AdminDashboard: React.FC = () => {
   const { users, currentUser, navigate, startRolePreview } = useAuth();
-  const { patients, auditLogs, backendStatus } = useEMR();
+  const { patients, auditLogs, backendStatus, pharmacyInventory, hospitalTimezone } = useEMR();
   const { departments, services, priceVersions, staffProfiles, loginEvents, isSyncing, syncWithBackend } = useAdmin();
+
+  const todayYmd = getHospitalDateTimeParts(Date.now(), hospitalTimezone).dateStr;
+  const activeStockBatches = pharmacyInventory.filter(
+    (item) => item.expiryDate >= todayYmd && item.availableStock > 0
+  );
+  const totalSellableUnits = activeStockBatches.reduce((sum, item) => sum + item.availableStock, 0);
+  const lowOrOutStockCount = pharmacyInventory.filter(
+    (item) => item.expiryDate >= todayYmd && item.availableStock <= 10
+  ).length;
 
   const [isAddUserOpen, setIsAddUserOpen] = useState(false);
   const [defaultAddRole, setDefaultAddRole] = useState<UserRole>('Front Desk');
@@ -248,7 +258,7 @@ export const AdminDashboard: React.FC = () => {
           </span>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
           <button
             onClick={() => navigate('/admin/users')}
             className="p-3 border border-slate-200 hover:border-blue-500 hover:bg-blue-50/50 rounded-lg text-left transition-all group"
@@ -302,7 +312,94 @@ export const AdminDashboard: React.FC = () => {
             <div className="font-bold text-xs text-slate-900">Pricing Engine</div>
             <div className="text-[10px] text-slate-500 mt-0.5">Versioned Tariffs</div>
           </button>
+
+          <button
+            onClick={() => navigate('/admin/pharmacy-stock')}
+            className="p-3 border border-slate-200 hover:border-teal-500 hover:bg-teal-50/50 rounded-lg text-left transition-all group"
+          >
+            <Pill className="w-5 h-5 text-teal-600 mb-2 group-hover:scale-110 transition-transform" />
+            <div className="font-bold text-xs text-slate-900">Pharmacy Stock Import</div>
+            <div className="text-[10px] text-teal-700 font-semibold mt-0.5">
+              {totalSellableUnits} Units · {activeStockBatches.length} Batches
+            </div>
+          </button>
         </div>
+      </div>
+
+      {/* Live Pharmacy Stock Levels Overview */}
+      <div className="bg-white border border-slate-200 rounded-lg p-4 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 mb-3">
+          <div className="flex items-center gap-2">
+            <Pill className="w-4 h-4 text-teal-600" />
+            <h2 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+              Pharmacy Stock Import — Current Stock Levels
+            </h2>
+            <span className="text-[10px] font-mono font-bold bg-teal-50 text-teal-800 px-2 py-0.5 rounded border border-teal-200">
+              {totalSellableUnits} Sellable Units · {activeStockBatches.length} Active Batches
+            </span>
+            {lowOrOutStockCount > 0 && (
+              <span className="text-[10px] font-mono font-bold bg-amber-50 text-amber-800 px-2 py-0.5 rounded border border-amber-200">
+                {lowOrOutStockCount} Low / Out
+              </span>
+            )}
+          </div>
+          <button
+            onClick={() => navigate('/admin/pharmacy-stock')}
+            className="text-xs text-teal-700 hover:text-teal-900 font-semibold"
+          >
+            Manage &amp; Add Batches &rarr;
+          </button>
+        </div>
+
+        {pharmacyInventory.length === 0 ? (
+          <div className="py-6 text-center text-xs text-slate-500">
+            No pharmacy stock batches synced yet. Open Pharmacy Stock Import to upload CSV or add a batch.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-slate-600 font-semibold text-[10px] uppercase border-b border-slate-200">
+                <tr>
+                  <th className="py-2 px-2.5">Medicine</th>
+                  <th className="py-2 px-2.5">Code</th>
+                  <th className="py-2 px-2.5">Batch</th>
+                  <th className="py-2 px-2.5">Expiry</th>
+                  <th className="py-2 px-2.5 text-right">Current Stock</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {pharmacyInventory.slice(0, 8).map((item) => {
+                  const isExp = item.expiryDate < todayYmd;
+                  const isOut = item.availableStock <= 0;
+                  const isLow = !isOut && item.availableStock <= 10;
+                  return (
+                    <tr key={item.id} className="hover:bg-slate-50/70">
+                      <td className="py-2 px-2.5 font-semibold text-slate-900">{item.medicineName}</td>
+                      <td className="py-2 px-2.5 font-mono text-[11px] text-slate-500">{item.medicineCode}</td>
+                      <td className="py-2 px-2.5 font-mono text-[11px] text-slate-700">{item.batchNumber}</td>
+                      <td className={`py-2 px-2.5 text-[11px] ${isExp ? 'text-rose-600 font-semibold' : 'text-slate-600'}`}>
+                        {item.expiryDate}
+                      </td>
+                      <td className="py-2 px-2.5 text-right">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                            isExp || isOut
+                              ? 'bg-rose-100 text-rose-700'
+                              : isLow
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-100 text-emerald-700'
+                          }`}
+                        >
+                          {item.availableStock} {item.unitType}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Two Column Layout: Recent Account Activity (Login Events) & Recent Administrative Changes (Audit Logs) */}

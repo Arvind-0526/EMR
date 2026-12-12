@@ -339,8 +339,8 @@ export function calculatePrescriptionPricing(
   const lines: PrescriptionLinePricing[] = items.map((item) => {
     const qty =
       typeof item.prescribedQty === 'number' &&
-      Number.isFinite(item.prescribedQty) &&
-      item.prescribedQty > 0
+        Number.isFinite(item.prescribedQty) &&
+        item.prescribedQty > 0
         ? item.prescribedQty
         : 0;
 
@@ -563,5 +563,180 @@ export function buildPharmacyMedicineNote(params: {
     doctorId: params.doctorId,
     generatedAt: params.generatedAt || new Date().toISOString(),
     ...pricing,
+  };
+}
+
+export interface StockDeductionEntry {
+  inventoryId: string;
+  medicineCode: string;
+  medicineName: string;
+  batchNumber: string;
+  unitType: string;
+  previousStock: number;
+  deductedQty: number;
+  remainingStock: number;
+}
+
+export interface StockDeductionResult {
+  success: boolean;
+  error?: string;
+  code?: 'ALREADY_DISPENSED' | 'INSUFFICIENT_STOCK' | 'BATCH_NOT_FOUND' | 'INVALID_QUANTITY';
+  deductions: StockDeductionEntry[];
+  updatedInventory: PharmacyInventoryItem[];
+}
+
+/**
+ * Validates and deducts dispensed prescription quantities from pharmacy inventory.
+ * Aggregates multi-line batch demand, prevents negative stock, and blocks duplicate deductions.
+ */
+export function deductInventoryForPrescription(params: {
+  inventory: PharmacyInventoryItem[];
+  prescriptions: PrescriptionItem[];
+  todayYmd: string;
+  alreadyDispensed?: boolean;
+}): StockDeductionResult {
+  const { inventory, prescriptions, todayYmd, alreadyDispensed } = params;
+
+  if (alreadyDispensed) {
+    return {
+      success: false,
+      code: 'ALREADY_DISPENSED',
+      error: 'This prescription order has already been dispensed. Duplicate stock deduction prevented.',
+      deductions: [],
+      updatedInventory: inventory,
+    };
+  }
+
+  const requestedByInvId = new Map<string, number>();
+
+  for (const rx of prescriptions) {
+    const medCode = (rx.medicineCode || '').trim();
+    const medName = (rx.medicine || '').trim();
+    const batchNum = (rx.batchNumber || '').trim();
+
+    let matchedItem: PharmacyInventoryItem | undefined;
+
+    if (medCode && batchNum) {
+      matchedItem = inventory.find(
+        (it) =>
+          it.medicineCode.trim().toLowerCase() === medCode.toLowerCase() &&
+          it.batchNumber.trim().toLowerCase() === batchNum.toLowerCase()
+      );
+      if (!matchedItem) {
+        const medExistsInInventory = inventory.some(
+          (it) =>
+            it.medicineCode.trim().toLowerCase() === medCode.toLowerCase() ||
+            (medName !== '' && it.medicineName.trim().toLowerCase() === medName.toLowerCase())
+        );
+        if (medExistsInInventory) {
+          return {
+            success: false,
+            code: 'BATCH_NOT_FOUND',
+            error: `Batch ${batchNum} for "${medName || medCode}" was not found in pharmacy inventory.`,
+            deductions: [],
+            updatedInventory: inventory,
+          };
+        }
+        continue;
+      }
+    } else {
+      const candidateBatches = inventory.filter(
+        (it) =>
+          (medCode !== '' && it.medicineCode.trim().toLowerCase() === medCode.toLowerCase()) ||
+          (medName !== '' && it.medicineName.trim().toLowerCase() === medName.toLowerCase())
+      );
+      if (candidateBatches.length === 0) {
+        continue;
+      }
+      matchedItem = selectBestBatchForMedicine(candidateBatches, todayYmd) || candidateBatches[0];
+    }
+
+    const rawQty = parsePrescribedUnitCount(rx);
+    const deductQty = Number.isInteger(rawQty) ? rawQty : Math.ceil(rawQty);
+    if (!Number.isFinite(deductQty) || deductQty <= 0) {
+      return {
+        success: false,
+        code: 'INVALID_QUANTITY',
+        error: `Invalid prescribed quantity for "${medName || matchedItem.medicineName}".`,
+        deductions: [],
+        updatedInventory: inventory,
+      };
+    }
+
+    requestedByInvId.set(matchedItem.id, (requestedByInvId.get(matchedItem.id) || 0) + deductQty);
+  }
+
+  const deductions: StockDeductionEntry[] = [];
+  for (const [invId, reqQty] of requestedByInvId.entries()) {
+    const invItem = inventory.find((it) => it.id === invId);
+    if (!invItem) {
+      return {
+        success: false,
+        code: 'BATCH_NOT_FOUND',
+        error: 'Matched inventory batch could not be found.',
+        deductions: [],
+        updatedInventory: inventory,
+      };
+    }
+
+    const available = Number(invItem.availableStock);
+    if (!Number.isFinite(available) || available <= 0) {
+      return {
+        success: false,
+        code: 'INSUFFICIENT_STOCK',
+        error: `"${invItem.medicineName}" (Batch ${invItem.batchNumber}) is out of stock (0 ${invItem.unitType}).`,
+        deductions: [],
+        updatedInventory: inventory,
+      };
+    }
+
+    if (reqQty > available) {
+      return {
+        success: false,
+        code: 'INSUFFICIENT_STOCK',
+        error: `Requested quantity (${reqQty} ${invItem.unitType}) for "${invItem.medicineName}" (Batch ${invItem.batchNumber}) exceeds available stock (${available} ${invItem.unitType}).`,
+        deductions: [],
+        updatedInventory: inventory,
+      };
+    }
+
+    const remainingStock = available - reqQty;
+    if (remainingStock < 0) {
+      return {
+        success: false,
+        code: 'INSUFFICIENT_STOCK',
+        error: `Insufficient stock for "${invItem.medicineName}" (Batch ${invItem.batchNumber}).`,
+        deductions: [],
+        updatedInventory: inventory,
+      };
+    }
+
+    deductions.push({
+      inventoryId: invItem.id,
+      medicineCode: invItem.medicineCode,
+      medicineName: invItem.medicineName,
+      batchNumber: invItem.batchNumber,
+      unitType: invItem.unitType,
+      previousStock: available,
+      deductedQty: reqQty,
+      remainingStock,
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  const updatedInventory = inventory.map((item) => {
+    const deductQty = requestedByInvId.get(item.id);
+    if (!deductQty) return item;
+    return {
+      ...item,
+      availableStock: Math.max(0, item.availableStock - deductQty),
+      updatedAt: nowIso,
+    };
+  });
+
+  return {
+    success: true,
+    deductions,
+    updatedInventory,
   };
 }

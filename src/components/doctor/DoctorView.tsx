@@ -70,7 +70,9 @@ type WorkspaceSubTab = 'assessment' | 'lab' | 'prescription' | 'outcome';
 const WAITING_STATUSES: Patient['status'][] = [
   'WAITING_FOR_DOCTOR',
   'IN_CONSULTATION',
+  'LAB_REPORT_READY',
   'LAB_COMPLETED',
+  'REFERRED_WAITING',
 ];
 
 const parseClinicalExamination = (
@@ -344,16 +346,27 @@ export const DoctorView: React.FC = () => {
   );
 
   const waitingCount = useMemo(() => {
+    const normalized = (effectiveUser?.name || '').trim().toLowerCase();
     const base =
-      filterMyPatientsOnly && effectiveUser?.name
+      filterMyPatientsOnly && (normalized || activeDoctorId)
         ? patients.filter(
-          (p) =>
-            (p.doctor || '').trim().toLowerCase() ===
-            effectiveUser.name.trim().toLowerCase()
-        )
+            (p) =>
+              (activeDoctorId && p.assignedDoctorId === activeDoctorId) ||
+              (normalized && (p.doctor || '').trim().toLowerCase() === normalized)
+          )
         : patients;
-    return base.filter((p) => WAITING_STATUSES.includes(p.status)).length;
-  }, [patients, filterMyPatientsOnly, effectiveUser?.name]);
+    return base.filter((p) => {
+      const vs = p.visitStatus || p.status;
+      return (
+        WAITING_STATUSES.includes(p.status) &&
+        vs !== 'DISCHARGED' &&
+        vs !== 'CLINICAL_COMPLETE' &&
+        vs !== 'CHECKED_OUT' &&
+        vs !== 'IN_LAB' &&
+        vs !== 'FOLLOW_UP_SCHEDULED'
+      );
+    }).length;
+  }, [patients, filterMyPatientsOnly, effectiveUser?.name, activeDoctorId]);
 
   const activePatient = useMemo(() => {
     if (selectedPatientId) {
@@ -463,6 +476,28 @@ export const DoctorView: React.FC = () => {
     }
   }, [activePatient?.id]);
 
+  // Keep lab results and locked Rx synced when Lab or Pharmacy updates the active visit
+  useEffect(() => {
+    if (!activePatient) return;
+    if (activePatient.consultation?.labOrders) {
+      setLabOrders(activePatient.consultation.labOrders);
+    }
+  }, [activePatient?.id, activePatient?.consultation?.labOrders]);
+
+  useEffect(() => {
+    if (!activePatient) return;
+    if (
+      activePatient.consultation?.pharmacyLocked &&
+      activePatient.consultation?.prescriptions
+    ) {
+      setPrescriptions(activePatient.consultation.prescriptions);
+    }
+  }, [
+    activePatient?.id,
+    activePatient?.consultation?.pharmacyLocked,
+    activePatient?.consultation?.prescriptions,
+  ]);
+
   // Keyboard shortcut Alt+H to open longitudinal chart modal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -484,18 +519,24 @@ export const DoctorView: React.FC = () => {
     }, 4000);
   };
 
-  // Queue interaction: start consultation
+  // Queue interaction: start or continue consultation
   const handleStartConsultationFromQueue = (patient: Patient) => {
     setSelectedPatientId(patient.id);
-    if (patient.status === 'WAITING_FOR_DOCTOR') {
+    if (patient.status === 'WAITING_FOR_DOCTOR' || patient.status === 'REFERRED_WAITING') {
       updatePatientStatus(
         patient.id,
         'IN_CONSULTATION',
-        `Consultation started by ${doctorDisplayName}`
+        patient.status === 'REFERRED_WAITING'
+          ? `Specialist referral accepted by ${doctorDisplayName}`
+          : `Consultation started by ${doctorDisplayName}`
       );
     }
     setMainTab('workspace');
-    setWorkspaceSubTab('assessment');
+    const hasCompletedLabs =
+      patient.status === 'LAB_REPORT_READY' ||
+      patient.status === 'LAB_COMPLETED' ||
+      Boolean(patient.consultation?.labOrders?.some((l) => l.status === 'Completed'));
+    setWorkspaceSubTab(hasCompletedLabs ? 'lab' : 'assessment');
   };
 
   const handleViewHistoryFromQueue = (patient: Patient) => {
@@ -763,8 +804,15 @@ export const DoctorView: React.FC = () => {
       };
     });
 
+    const effectivePrescriptions =
+      activePatient.consultation?.pharmacyLocked &&
+      activePatient.consultation?.prescriptions &&
+      activePatient.consultation.prescriptions.length > 0
+        ? activePatient.consultation.prescriptions
+        : enrichedPrescriptions;
+
     const pharmacyNote =
-      enrichedPrescriptions.length > 0
+      effectivePrescriptions.length > 0
         ? buildPharmacyMedicineNote({
             patientId: activePatient.id,
             patientNumber: activePatient.patientNumber || activePatient.token || activePatient.id,
@@ -772,7 +820,7 @@ export const DoctorView: React.FC = () => {
             visitId: consultationId,
             doctorName: activePatient.doctor || doctorDisplayName,
             doctorId: activeDoctorId,
-            prescriptions: enrichedPrescriptions,
+            prescriptions: effectivePrescriptions,
           })
         : null;
 
@@ -789,12 +837,15 @@ export const DoctorView: React.FC = () => {
       diagnoses,
       doctorNotes: doctorNotes.trim(),
       generalAdvice: Array.from(new Set([...generalAdvice, ...dischargeAdviceChips])),
-      prescriptions: enrichedPrescriptions,
+      prescriptions: effectivePrescriptions,
       labOrders,
       followUp: followUpPayload,
       referral: referralPayload,
       discharge: dischargePayload,
       pharmacyNote,
+      pharmacyLocked: activePatient.consultation?.pharmacyLocked,
+      pharmacySentAt: activePatient.consultation?.pharmacySentAt,
+      stockDeducted: activePatient.consultation?.stockDeducted,
     };
   };
 
@@ -979,14 +1030,18 @@ export const DoctorView: React.FC = () => {
       lastSubmittedSignatureRef.current = sig;
 
       const routeMessages: Record<typeof targetRoute, string> = {
-        PHARMACY: `Consultation submitted & Rx sent to Pharmacy for ${activePatient.name}.`,
-        LAB: `Consultation submitted & diagnostic orders sent to Laboratory for ${activePatient.name}.`,
+        PHARMACY: `Rx locked & sent to Pharmacy (PHARMACY PENDING) for ${activePatient.name}. Continue to Outcome & Closure when ready.`,
+        LAB: `Diagnostic orders sent to Laboratory (IN LAB) for ${activePatient.name}. Patient moved from waiting queue.`,
         FOLLOW_UP: `Follow-up scheduled (${followUpDate}) & consultation saved for ${activePatient.name}.`,
-        REFERRAL: `Referral to ${referralDepartment} saved & consultation completed for ${activePatient.name}.`,
-        DISCHARGE: `Outcome (${dischargeStatus || 'Discharged'}) saved & consultation closed for ${activePatient.name}.`,
+        REFERRAL: `Referred to ${referralSpecialistName || referralDepartment} (${referralDepartment}) — same visit kept active.`,
+        DISCHARGE: `Outcome (${dischargeStatus || 'Discharged'}) saved & patient cleared from doctor queue for ${activePatient.name}.`,
       };
       showToast(routeMessages[targetRoute]);
       setConfirmSendState({ open: false });
+      if (targetRoute !== 'PHARMACY') {
+        setSelectedPatientId(null);
+        setMainTab('queue');
+      }
     } finally {
       setIsSubmittingConsultation(false);
     }
@@ -1119,6 +1174,7 @@ export const DoctorView: React.FC = () => {
         {mainTab === 'queue' && (
           <DoctorQueueTab
             patients={patients}
+            doctorId={activeDoctorId}
             doctorName={effectiveUser?.name}
             filterMyPatientsOnly={filterMyPatientsOnly}
             onToggleMyPatients={setFilterMyPatientsOnly}
@@ -1391,6 +1447,100 @@ export const DoctorView: React.FC = () => {
                     </div>
                   </section>
 
+                  {/* Specialist Referral Banner (when patient is a specialist referral) */}
+                  {activePatient.consultation?.referral && (
+                    <section className="bg-purple-50/80 border border-purple-200 rounded-2xl p-4 shadow-2xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-bold text-purple-900">
+                          Specialist Referral Note
+                        </h3>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200">
+                          {activePatient.consultation.referral.department}
+                        </span>
+                      </div>
+                      {activePatient.consultation.referral.reasons?.length > 0 && (
+                        <div className="text-xs text-purple-900">
+                          <strong>Reason:</strong>{' '}
+                          {activePatient.consultation.referral.reasons.join(', ')}
+                        </div>
+                      )}
+                      {activePatient.consultation.referral.notes && (
+                        <div className="text-xs text-purple-800 leading-relaxed">
+                          <strong>Notes:</strong> {activePatient.consultation.referral.notes}
+                        </div>
+                      )}
+                    </section>
+                  )}
+
+                  {/* Published Lab Reports Card (visible across workspace sub-tabs) */}
+                  {labOrders.some(
+                    (o) => o.status === 'Completed' || (o.results && o.results.length > 0)
+                  ) && (
+                    <section className="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 shadow-2xs space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-bold text-amber-900 flex items-center gap-1.5">
+                          <FlaskConical className="w-3.5 h-3.5 text-amber-700" />
+                          <span>Lab Report Ready</span>
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => setWorkspaceSubTab('lab')}
+                          className="text-[11px] font-bold text-amber-800 hover:text-amber-950 underline cursor-pointer"
+                        >
+                          Open Lab Tab
+                        </button>
+                      </div>
+                      <div className="space-y-2">
+                        {labOrders
+                          .filter(
+                            (o) =>
+                              o.status === 'Completed' || (o.results && o.results.length > 0)
+                          )
+                          .map((o, idx) => (
+                            <div
+                              key={`left-lab-${o.id}-${idx}`}
+                              className="p-2.5 rounded-xl bg-white border border-amber-200/80 text-xs space-y-1"
+                            >
+                              <div className="flex items-center justify-between gap-2 font-bold text-slate-900">
+                                <span>{o.testName}</span>
+                                <span className="text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-full">
+                                  {o.status}
+                                </span>
+                              </div>
+                              {o.results && o.results.length > 0 ? (
+                                <div className="space-y-0.5 pt-1">
+                                  {o.results.map((r, rIdx) => (
+                                    <div
+                                      key={rIdx}
+                                      className="flex items-center justify-between gap-2 text-[11px]"
+                                    >
+                                      <span className="text-slate-600 truncate">
+                                        {r.name}:
+                                      </span>
+                                      <span
+                                        className={`font-mono font-semibold shrink-0 ${
+                                          r.status && r.status !== 'Normal'
+                                            ? 'text-rose-700'
+                                            : 'text-slate-900'
+                                        }`}
+                                      >
+                                        {r.value} {r.unit}
+                                        {r.status && r.status !== 'Normal' ? ` (${r.status})` : ''}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <div className="text-[11px] text-slate-500">
+                                  Report completed{o.completedAt ? ` at ${o.completedAt}` : ''}.
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                      </div>
+                    </section>
+                  )}
+
                   {/* 4. Expandable Past History & Visits Card */}
                   <section className="bg-white border border-slate-200/90 rounded-2xl p-4 shadow-2xs space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
@@ -1629,29 +1779,82 @@ export const DoctorView: React.FC = () => {
                           {labOrders.map((order, idx) => (
                             <div
                               key={`${order.id}-${idx}`}
-                              className="p-3 text-xs flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50"
+                              className="p-3 text-xs space-y-2 hover:bg-slate-50/70"
                             >
-                              <div>
-                                <div className="font-bold text-slate-900">
-                                  {order.testName}
+                              <div className="flex flex-wrap items-center justify-between gap-3">
+                                <div>
+                                  <div className="font-bold text-slate-900">
+                                    {order.testName}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500">
+                                    {order.category} · Ordered {order.orderedAt}
+                                    {order.completedAt ? ` · Completed ${order.completedAt}` : ''}
+                                  </div>
                                 </div>
-                                <div className="text-[11px] text-slate-500">
-                                  {order.category} · Ordered {order.orderedAt}
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full border text-[11px] font-bold ${
+                                      order.status === 'Completed'
+                                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                        : 'bg-teal-50 border-teal-200 text-teal-800'
+                                    }`}
+                                  >
+                                    {order.status === 'Completed'
+                                      ? 'Completed · Report Ready'
+                                      : order.status}
+                                  </span>
+                                  {order.status !== 'Completed' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveLabOrder(order.id)}
+                                      className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg cursor-pointer"
+                                      title="Remove lab order"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                 </div>
                               </div>
-                              <div className="flex items-center gap-2">
-                                <span className="px-2 py-0.5 rounded-full bg-teal-50 border border-teal-200 text-teal-800 text-[11px] font-bold">
-                                  {order.status}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveLabOrder(order.id)}
-                                  className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg cursor-pointer"
-                                  title="Remove lab order"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
+                              {order.results && order.results.length > 0 && (
+                                <div className="bg-emerald-50/50 border border-emerald-200/80 rounded-lg p-2.5 overflow-x-auto">
+                                  <table className="w-full text-[11px] text-left">
+                                    <thead>
+                                      <tr className="text-slate-500 border-b border-emerald-200/60">
+                                        <th className="py-1 pr-3 font-semibold">Parameter</th>
+                                        <th className="py-1 pr-3 font-semibold">Value</th>
+                                        <th className="py-1 pr-3 font-semibold">Normal Range</th>
+                                        <th className="py-1 font-semibold">Flag</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-emerald-100/70">
+                                      {order.results.map((r, rIdx) => (
+                                        <tr key={rIdx}>
+                                          <td className="py-1 pr-3 font-medium text-slate-800">
+                                            {r.name}
+                                          </td>
+                                          <td className="py-1 pr-3 font-mono font-bold text-slate-900">
+                                            {r.value} {r.unit}
+                                          </td>
+                                          <td className="py-1 pr-3 font-mono text-slate-500">
+                                            {r.refRange || '—'}
+                                          </td>
+                                          <td className="py-1">
+                                            <span
+                                              className={`px-1.5 py-0.5 rounded font-bold ${
+                                                r.status && r.status !== 'Normal'
+                                                  ? 'bg-rose-100 text-rose-700'
+                                                  : 'bg-emerald-100 text-emerald-800'
+                                              }`}
+                                            >
+                                              {r.status || 'Normal'}
+                                            </span>
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
                             </div>
                           ))}
                         </div>
@@ -1674,6 +1877,21 @@ export const DoctorView: React.FC = () => {
                       hospitalId={currentHospitalId}
                       pharmacyInventory={pharmacyInventory}
                       todayYmd={consultationDateYmd}
+                      isAlreadyDispensed={Boolean(
+                        activePatient?.consultation?.stockDeducted ||
+                          activePatient?.pharmacyStatus === 'DISPENSED'
+                      )}
+                      isPharmacyLocked={Boolean(
+                        activePatient?.consultation?.pharmacyLocked ||
+                          activePatient?.pharmacyOrder?.locked ||
+                          (activePatient?.pharmacyStatus &&
+                            activePatient.pharmacyStatus !== 'NONE')
+                      )}
+                      pharmacyStatus={
+                        activePatient?.pharmacyStatus ||
+                        activePatient?.pharmacyOrder?.status ||
+                        'NONE'
+                      }
                       onSaveFavorite={(fav) => saveDoctorRxFavorite(fav)}
                       onDeleteFavorite={(favId) =>
                         deleteDoctorRxFavorite(favId, activeDoctorId)

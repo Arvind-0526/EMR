@@ -122,7 +122,8 @@ if ($method === 'POST') {
     $uploadedBy = trim($input['uploadedBy'] ?? '') ?: 'Business Admin';
     $filename = trim($input['filename'] ?? '') ?: 'pharmacy_stock.csv';
     $snapshotDate = trim($input['snapshotDate'] ?? '') ?: date('Y-m-d');
-    $syncMode = ($input['syncMode'] ?? 'snapshot') === 'merge' ? 'merge' : 'snapshot';
+    $rawSyncMode = trim((string)($input['syncMode'] ?? 'snapshot'));
+    $syncMode = in_array($rawSyncMode, ['snapshot', 'merge', 'add'], true) ? $rawSyncMode : 'snapshot';
     $rows = $input['rows'] ?? [];
     $totalRecords = (int)($input['totalRecords'] ?? count($rows));
     $validRecords = (int)($input['validRecords'] ?? count($rows));
@@ -141,8 +142,11 @@ if ($method === 'POST') {
             $stmtClear->execute([':hospId' => $hospitalId]);
         }
 
-        // Always overwrite available_stock with the exact CSV value (never increment/add).
-        $stmtUpsert = $pdo->prepare('
+        $stockUpdateExpr = $syncMode === 'add'
+            ? 'available_stock = available_stock + VALUES(available_stock)'
+            : 'available_stock = VALUES(available_stock)';
+
+        $stmtUpsert = $pdo->prepare("
             INSERT INTO pharmacy_inventory (
                 id, hospital_id, medicine_code, medicine_name, generic_name,
                 category, unit_type, batch_number, expiry_date,
@@ -158,12 +162,12 @@ if ($method === 'POST') {
                 category = VALUES(category),
                 unit_type = VALUES(unit_type),
                 expiry_date = VALUES(expiry_date),
-                available_stock = VALUES(available_stock),
+                {$stockUpdateExpr},
                 buying_cost = VALUES(buying_cost),
                 retail_price = VALUES(retail_price),
                 snapshot_date = VALUES(snapshot_date),
                 updated_at = CURRENT_TIMESTAMP
-        ');
+        ");
 
         foreach ($rows as $row) {
             $medCode = trim($row['medicineCode'] ?? '');
