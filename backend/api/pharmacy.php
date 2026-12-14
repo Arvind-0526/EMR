@@ -463,10 +463,11 @@ if ($method === 'PUT') {
             $stmtUpdPo->execute([':by' => $dispensedBy, ':id' => $poRow['id']]);
         }
 
-        // Preserve clinical visit_status (e.g. DISCHARGED or IN_CONSULTATION) until Front Desk explicitly clicks Check-Out
-        $preservedVisitStatus = in_array($currentVisitStatus, ['PHARMACY_PENDING', 'PHARMACY_READY', ''], true)
-            ? 'DISCHARGED'
-            : $currentVisitStatus;
+        // Route back to Front Desk Exit Queue (READY_FOR_CHECKOUT), or keep IN_LAB if diagnostic labs remain pending
+        $stmtPendingLabs = $pdo->prepare('SELECT COUNT(*) FROM lab_orders WHERE patient_id = :pid AND status != "Completed"');
+        $stmtPendingLabs->execute([':pid' => $patientId]);
+        $hasPendingLabs = ((int)$stmtPendingLabs->fetchColumn()) > 0;
+        $preservedVisitStatus = $hasPendingLabs ? 'IN_LAB' : 'READY_FOR_CHECKOUT';
 
         if ($hasPharmStatusCol && $hasVisitStatusCol) {
             $stmtP = $pdo->prepare('UPDATE patients SET pharmacy_status = "DISPENSED", visit_status = :vs, status = :s WHERE id = :pid');
@@ -475,8 +476,8 @@ if ($method === 'PUT') {
             $stmtP = $pdo->prepare('UPDATE patients SET pharmacy_status = "DISPENSED", status = :s WHERE id = :pid');
             $stmtP->execute([':s' => $preservedVisitStatus, ':pid' => $patientId]);
         } else {
-            $stmtP = $pdo->prepare('UPDATE patients SET status = "COMPLETED" WHERE id = :pid');
-            $stmtP->execute([':pid' => $patientId]);
+            $stmtP = $pdo->prepare('UPDATE patients SET status = :s WHERE id = :pid');
+            $stmtP->execute([':s' => $preservedVisitStatus, ':pid' => $patientId]);
         }
 
         $tlId = 'TL-' . time() . '-' . rand(100, 999);

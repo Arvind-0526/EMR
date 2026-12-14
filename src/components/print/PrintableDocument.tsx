@@ -4,10 +4,11 @@ import { useAdmin } from '../../store/adminContext';
 import { Printer, X, Activity } from 'lucide-react';
 import { formatTime12h, getHospitalDateTimeParts, getTimezoneShortLabel } from '../../utils/timezone';
 import { buildPharmacyMedicineNote, formatUsd } from '../../utils/prescriptionPricingEngine';
+import { buildConsolidatedVisitBill, formatBillingAmount, getCategoryBillingSummary } from '../../utils/consolidatedBilling';
 
 export const PrintableDocument: React.FC = () => {
   const { printDoc, setPrintDoc, patients, hospitalTimezone } = useEMR();
-  const { settings } = useAdmin();
+  const { settings, services, doctorProfiles, labTests } = useAdmin();
 
   if (!printDoc) return null;
 
@@ -545,6 +546,385 @@ export const PrintableDocument: React.FC = () => {
               ) : (
                 <div className="py-6 text-center text-xs text-slate-500 border border-dashed border-slate-300 rounded">
                   No medications recorded for this visit.
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* DOCUMENT SPECIFIC VIEW 5B: PAID LABORATORY REQUISITION & FEE SLIP */}
+          {printDoc.type === 'paidLabSlip' && (() => {
+            const resolvedBill = buildConsolidatedVisitBill({
+              patient,
+              services,
+              doctorProfiles,
+              labTests,
+              settings,
+              existingBilling: patient.billing || null,
+            });
+            const catSummary = getCategoryBillingSummary(resolvedBill);
+            const labSummary = catSummary.Laboratory;
+            const labReceipts = (resolvedBill.payments || []).filter(
+              (tx) => tx.scope === 'LAB' || tx.scope === 'FULL_BALANCE'
+            );
+            const fmt = (n: number) =>
+              formatBillingAmount(n, resolvedBill.currencySymbol, resolvedBill.currencyCode);
+            const isLabSettled = labSummary.total > 0 && labSummary.due <= 0;
+            const labOrdersList = patient.consultation?.labOrders || [];
+
+            return (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                  <div>
+                    <h2 className="text-sm font-bold uppercase tracking-wider text-slate-800">
+                      Hospital Laboratory Requisition &amp; Fee Slip
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      Invoice: <strong className="font-mono text-slate-800">{resolvedBill.invoiceNumber}</strong>
+                      {labReceipts.length > 0 && (
+                        <>
+                          {' · '}Receipt(s):{' '}
+                          <strong className="font-mono text-teal-800">
+                            {labReceipts.map((r) => r.receiptNumber).join(', ')}
+                          </strong>
+                        </>
+                      )}
+                    </p>
+                  </div>
+                  <span
+                    className={`px-3 py-1 text-xs font-extrabold rounded border uppercase tracking-wider ${
+                      isLabSettled
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                        : labSummary.paid > 0
+                        ? 'bg-amber-50 text-amber-800 border-amber-300'
+                        : 'bg-rose-50 text-rose-800 border-rose-300'
+                    }`}
+                  >
+                    {isLabSettled ? 'LAB FEE PAID' : labSummary.paid > 0 ? 'PARTIAL PAID' : 'FEE DUE'}
+                  </span>
+                </div>
+
+                {labOrdersList.length > 0 ? (
+                  <div className="border border-slate-200 rounded overflow-hidden">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-slate-100 text-slate-700 font-semibold border-b border-slate-200">
+                        <tr>
+                          <th className="py-2 px-2.5">#</th>
+                          <th className="py-2 px-2.5">Diagnostic Test</th>
+                          <th className="py-2 px-2.5">Category / Sample</th>
+                          <th className="py-2 px-2.5">Urgency</th>
+                          <th className="py-2 px-2.5 text-right">Fee</th>
+                          <th className="py-2 px-2.5 text-center">Payment Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {labOrdersList.map((order, idx) => {
+                          const billLine = resolvedBill.items.find(
+                            (i) => i.category === 'Laboratory' && i.sourceRef === `LAB:${order.id}`
+                          );
+                          const catalogMeta = labTests.find(
+                            (lt) => lt.name.toLowerCase() === order.testName.toLowerCase()
+                          );
+                          const itemPaid = (billLine?.dueAmount ?? (billLine?.totalPrice || 0)) <= 0 && (billLine?.paidAmount || 0) > 0;
+                          return (
+                            <tr key={order.id}>
+                              <td className="py-2 px-2.5 font-mono text-slate-400">{idx + 1}</td>
+                              <td className="py-2 px-2.5 font-semibold text-slate-900">{order.testName}</td>
+                              <td className="py-2 px-2.5 text-slate-600">
+                                {order.category}
+                                {catalogMeta?.sampleType ? ` · ${catalogMeta.sampleType}` : ''}
+                              </td>
+                              <td className="py-2 px-2.5">
+                                <span
+                                  className={`px-1.5 py-0.5 text-[10px] font-bold rounded ${
+                                    order.urgency === 'Stat'
+                                      ? 'bg-rose-100 text-rose-800'
+                                      : 'bg-slate-100 text-slate-700'
+                                  }`}
+                                >
+                                  {order.urgency}
+                                </span>
+                              </td>
+                              <td className="py-2 px-2.5 text-right font-mono font-bold text-slate-900">
+                                {fmt(billLine?.totalPrice || 0)}
+                              </td>
+                              <td className="py-2 px-2.5 text-center">
+                                <span
+                                  className={`px-2 py-0.5 text-[10px] font-bold rounded ${
+                                    itemPaid
+                                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                      : 'bg-amber-50 text-amber-800 border border-amber-200'
+                                  }`}
+                                >
+                                  {itemPaid ? 'PAID' : 'DUE'}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="py-6 text-center text-xs text-slate-500 border border-dashed border-slate-300 rounded">
+                    No laboratory tests ordered for this visit yet.
+                  </div>
+                )}
+
+                <div className="grid grid-cols-3 gap-2 p-3 bg-teal-50/60 border border-teal-200 rounded text-xs">
+                  <div>
+                    <div className="text-[10px] text-slate-500 uppercase font-bold">Total Lab Charges</div>
+                    <div className="font-mono font-bold text-slate-900">{fmt(labSummary.total)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-emerald-700 uppercase font-bold">Lab Fee Paid</div>
+                    <div className="font-mono font-bold text-emerald-800">{fmt(labSummary.paid)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-amber-800 uppercase font-bold">Lab Balance Due</div>
+                    <div className="font-mono font-extrabold text-slate-900">{fmt(labSummary.due)}</div>
+                  </div>
+                </div>
+
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded text-[11px] text-slate-600">
+                  <strong>Instructions:</strong> Please present this slip at the Hospital Laboratory / Diagnostic Desk for specimen collection or scan, then return to Dr. {patient.doctor} once results are ready.
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* DOCUMENT SPECIFIC VIEW 6: CONSOLIDATED INVOICE / PAYMENT RECEIPT */}
+          {(printDoc.type === 'consolidatedInvoice' || printDoc.type === 'recordsBundle') && (() => {
+            const resolvedBill = buildConsolidatedVisitBill({
+              patient,
+              services,
+              doctorProfiles,
+              labTests,
+              settings,
+              existingBilling: patient.billing || null,
+            });
+            const fmt = (n: number) =>
+              formatBillingAmount(n, resolvedBill.currencySymbol, resolvedBill.currencyCode);
+            return (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                  <div>
+                    <h2 className="text-sm font-bold uppercase tracking-wider text-slate-800">
+                      Consolidated Outpatient Invoice &amp; Receipt
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      Invoice No: <strong className="font-mono text-slate-800">{resolvedBill.invoiceNumber}</strong>
+                      {' · '}Payment Status: <strong className={resolvedBill.paymentStatus === 'Paid' ? 'text-emerald-700' : 'text-amber-700'}>{resolvedBill.paymentStatus}</strong>
+                      {' · '}Method: <strong>{resolvedBill.paymentMethod}</strong>
+                    </p>
+                  </div>
+                  <span className={`px-2.5 py-1 text-xs font-bold rounded border ${resolvedBill.paymentStatus === 'Paid' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-amber-50 text-amber-800 border-amber-200'}`}>
+                    {resolvedBill.paymentStatus.toUpperCase()}
+                  </span>
+                </div>
+
+                <div className="border border-slate-200 rounded overflow-hidden">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-100 text-slate-700 font-semibold border-b border-slate-200">
+                      <tr>
+                        <th className="py-2 px-2.5">#</th>
+                        <th className="py-2 px-2.5">Category</th>
+                        <th className="py-2 px-2.5">Service / Item Description</th>
+                        <th className="py-2 px-2.5 text-right">Qty</th>
+                        <th className="py-2 px-2.5 text-right">Unit Rate</th>
+                        <th className="py-2 px-2.5 text-right">Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {resolvedBill.items.map((item, idx) => (
+                        <tr key={item.id}>
+                          <td className="py-2 px-2.5 font-mono text-slate-400">{idx + 1}</td>
+                          <td className="py-2 px-2.5 font-semibold text-slate-700">{item.category}</td>
+                          <td className="py-2 px-2.5 text-slate-900">{item.description}</td>
+                          <td className="py-2 px-2.5 text-right font-mono">{item.quantity}</td>
+                          <td className="py-2 px-2.5 text-right font-mono">{fmt(item.unitPrice)}</td>
+                          <td className="py-2 px-2.5 text-right font-mono font-bold text-slate-900">{fmt(item.totalPrice)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 p-3 bg-slate-50 border border-slate-200 rounded text-xs">
+                  <div>
+                    <div className="text-[10px] text-slate-500 uppercase font-bold">Consultation</div>
+                    <div className="font-mono font-bold text-slate-900">{fmt(resolvedBill.consultationTotal)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500 uppercase font-bold">Procedures</div>
+                    <div className="font-mono font-bold text-slate-900">{fmt(resolvedBill.procedureTotal)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500 uppercase font-bold">Lab Tests</div>
+                    <div className="font-mono font-bold text-slate-900">{fmt(resolvedBill.labTotal)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500 uppercase font-bold">Pharmacy</div>
+                    <div className="font-mono font-bold text-slate-900">{fmt(resolvedBill.pharmacyTotal)}</div>
+                  </div>
+                  <div className="bg-emerald-50 border border-emerald-200 rounded p-1.5">
+                    <div className="text-[10px] text-emerald-700 uppercase font-bold">Paid Total</div>
+                    <div className="font-mono font-extrabold text-sm text-emerald-800">{fmt(resolvedBill.paidTotal ?? 0)}</div>
+                  </div>
+                  <div className="bg-white border border-slate-300 rounded p-1.5">
+                    <div className="text-[10px] text-slate-600 uppercase font-bold">Balance Due</div>
+                    <div className="font-mono font-extrabold text-sm text-slate-900">
+                      {fmt(resolvedBill.balanceDue ?? Math.max(0, resolvedBill.grandTotal - (resolvedBill.paidTotal ?? 0)))}
+                    </div>
+                  </div>
+                </div>
+
+                {(resolvedBill.payments || []).length > 0 && (
+                  <div className="border border-slate-200 rounded p-2.5 text-[11px] bg-white space-y-1">
+                    <div className="font-bold text-slate-700 uppercase tracking-wider text-[10px]">
+                      Payment Transactions Recorded
+                    </div>
+                    {(resolvedBill.payments || []).map((tx) => (
+                      <div key={tx.id} className="flex justify-between font-mono text-slate-700">
+                        <span>
+                          {tx.receiptNumber} · {tx.scope.replace(/_/g, ' ')} ({tx.paymentMethod}) ·{' '}
+                          {tx.paidAtDisplay || tx.paidAt.slice(11, 16)}
+                        </span>
+                        <span className="font-bold text-emerald-700">{fmt(tx.amount)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* DOCUMENT SPECIFIC VIEW 7: REFERRAL LETTER */}
+          {(printDoc.type === 'referralSummary' || (printDoc.type === 'recordsBundle' && patient.consultation?.referral)) && (
+            <div className="space-y-4 pt-2 border-t border-slate-200">
+              <div className="border-b border-slate-200 pb-2">
+                <h2 className="text-sm font-bold uppercase tracking-wider text-slate-800">
+                  Specialist Referral Letter
+                </h2>
+              </div>
+              {patient.consultation?.referral ? (
+                <div className="p-3 bg-teal-50/50 border border-teal-200 rounded text-xs space-y-2">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <span className="text-[10px] text-slate-500 uppercase font-bold block">Referring Clinician</span>
+                      <span className="font-semibold text-slate-900">{patient.consultation.referral.referringDoctor}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-500 uppercase font-bold block">Target Specialty / Specialist</span>
+                      <span className="font-semibold text-teal-900">
+                        {patient.consultation.referral.department}
+                        {patient.consultation.referral.specialistName ? ` (${patient.consultation.referral.specialistName})` : ''}
+                      </span>
+                    </div>
+                  </div>
+                  {patient.consultation.referral.reasons.length > 0 && (
+                    <div>
+                      <span className="font-bold text-slate-700">Reason(s) for Referral: </span>
+                      <span>{patient.consultation.referral.reasons.join(', ')}</span>
+                    </div>
+                  )}
+                  {patient.consultation.referral.notes && (
+                    <div>
+                      <span className="font-bold text-slate-700">Clinical Referral Notes: </span>
+                      <span>{patient.consultation.referral.notes}</span>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="py-4 text-center text-xs text-slate-500 border border-dashed border-slate-300 rounded">
+                  No specialist referral recorded for this visit.
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* EXTRA BUNDLE SECTIONS: Rx, Lab Reports, & Discharge/Follow-Up Summary */}
+          {printDoc.type === 'recordsBundle' && (
+            <div className="space-y-5 pt-2 border-t border-slate-300">
+              {rxItems.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 border-b border-slate-200 pb-1">
+                    Outpatient e-Prescription ({rxItems.length} item(s))
+                  </h3>
+                  <table className="w-full text-xs text-left border border-slate-200">
+                    <thead className="bg-slate-100 text-slate-700 font-semibold border-b border-slate-200">
+                      <tr>
+                        <th className="py-1.5 px-2">#</th>
+                        <th className="py-1.5 px-2">Medicine</th>
+                        <th className="py-1.5 px-2">Dosage &amp; Frequency</th>
+                        <th className="py-1.5 px-2">Duration</th>
+                        <th className="py-1.5 px-2">Timing / Instructions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {rxItems.map((rx, idx) => (
+                        <tr key={`${rx.id || 'brx'}-${idx}`}>
+                          <td className="py-1.5 px-2 font-mono text-slate-400">{idx + 1}</td>
+                          <td className="py-1.5 px-2 font-semibold text-slate-900">
+                            {rx.medicine} {rx.strength ? `(${rx.strength})` : ''}
+                          </td>
+                          <td className="py-1.5 px-2">{rx.dosage} · {rx.frequency}</td>
+                          <td className="py-1.5 px-2">{rx.duration}</td>
+                          <td className="py-1.5 px-2 text-slate-600">{rx.timing} {rx.instructions ? `· ${rx.instructions}` : ''}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {patient.consultation?.labOrders && patient.consultation.labOrders.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 border-b border-slate-200 pb-1">
+                    Laboratory &amp; Diagnostic Reports ({patient.consultation.labOrders.length})
+                  </h3>
+                  <div className="space-y-2">
+                    {patient.consultation.labOrders.map((lo) => (
+                      <div key={lo.id} className="p-2.5 border border-slate-200 rounded text-xs">
+                        <div className="flex justify-between font-bold text-slate-800 mb-1">
+                          <span>{lo.testName}</span>
+                          <span className="font-mono text-[11px]">{lo.status}</span>
+                        </div>
+                        {lo.results && lo.results.length > 0 && (
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[11px] text-slate-700">
+                            {lo.results.map((r, i) => (
+                              <div key={i} className="bg-slate-50 px-2 py-1 rounded">
+                                <span className="font-semibold">{r.name}:</span> {r.value} {r.unit} ({r.status})
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(patient.consultation?.discharge || patient.consultation?.followUp) && (
+                <div className="p-3 bg-emerald-50/40 border border-emerald-200 rounded text-xs space-y-1.5">
+                  <h3 className="font-bold uppercase tracking-wider text-emerald-900">
+                    Discharge &amp; Follow-Up Instructions
+                  </h3>
+                  {patient.consultation.discharge && (
+                    <div>
+                      <span className="font-semibold">Status:</span>{' '}
+                      {patient.consultation.discharge.outcomeStatus || patient.consultation.discharge.dischargeCondition}
+                      {patient.consultation.discharge.additionalInstructions
+                        ? ` · ${patient.consultation.discharge.additionalInstructions}`
+                        : ''}
+                    </div>
+                  )}
+                  {patient.consultation.followUp && (
+                    <div>
+                      <span className="font-semibold text-blue-800">Next Follow-Up Appointment:</span>{' '}
+                      {patient.consultation.followUp.date} at {patient.consultation.followUp.time} with{' '}
+                      {patient.consultation.followUp.doctor} ({patient.consultation.followUp.reason})
+                    </div>
+                  )}
                 </div>
               )}
             </div>

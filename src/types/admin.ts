@@ -231,3 +231,36 @@ export interface CustomRole {
   createdAt: string;
   hospitalId?: string;
 }
+
+export type LabTestCategory =
+  | 'Blood'
+  | 'Imaging / Scan'
+  | 'Urine'
+  | 'Cardiac'
+  | 'Hormonal'
+  | 'Microbiology';
+
+export interface LabTestParameterTemplate {
+  name: string;
+  value: string;
+  unit: string;
+  refRange: string;
+  status: 'Normal' | 'High' | 'Low' | 'Abnormal' | 'Critical';
+}
+
+export interface ManagedLabTest {
+  id: string;
+  testCode: string;
+  name: string;
+  category: LabTestCategory | string;
+  sampleType: string;
+  price: number;
+  currencyCode: string;
+  turnaroundTime?: string;
+  description?: string;
+  isActive: boolean;
+  defaultParameters?: LabTestParameterTemplate[];
+  hospitalId?: string;
+  createdAt: string;
+  updatedAt: string;
+}

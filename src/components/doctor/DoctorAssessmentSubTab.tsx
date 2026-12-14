@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { DIAGNOSES_DATA } from '../../data/diagnoses';
-import { LAB_TESTS_CATALOG } from '../../data/labTests';
+import { useAdmin } from '../../store/adminContext';
 import { DiagnosisEntry, LabOrder } from '../../types/emr';
 
 export interface ExamItem {
@@ -95,15 +95,23 @@ export const DoctorAssessmentSubTab: React.FC<DoctorAssessmentSubTabProps> = ({
     ).slice(0, 8);
   }, [diagQuery]);
 
+  const { labTests, settings } = useAdmin();
+  const activeLabTests = useMemo(() => labTests.filter((lt) => lt.isActive), [labTests]);
+  const currencySymbol = settings.currencySymbol || '₹';
+
   const matchingLabs = useMemo(() => {
     const q = labQuery.trim().toLowerCase();
-    if (!q) return LAB_TESTS_CATALOG.slice(0, 6);
-    return LAB_TESTS_CATALOG.filter(
-      (t) =>
-        t.name.toLowerCase().includes(q) ||
-        t.category.toLowerCase().includes(q)
-    ).slice(0, 8);
-  }, [labQuery]);
+    if (!q) return activeLabTests.slice(0, 8);
+    return activeLabTests
+      .filter(
+        (t) =>
+          t.name.toLowerCase().includes(q) ||
+          t.category.toLowerCase().includes(q) ||
+          t.testCode.toLowerCase().includes(q) ||
+          t.sampleType.toLowerCase().includes(q)
+      )
+      .slice(0, 10);
+  }, [labQuery, activeLabTests]);
 
   const handleAddCustomExam = () => {
     const clean = newExamText.trim();
@@ -477,8 +485,18 @@ export const DoctorAssessmentSubTab: React.FC<DoctorAssessmentSubTabProps> = ({
                   }}
                   className="w-full px-3 py-2 text-left text-xs hover:bg-teal-50 flex items-center justify-between gap-2 cursor-pointer"
                 >
-                  <span className="font-medium text-slate-900">{t.name}</span>
-                  <span className="text-[11px] text-teal-700 font-semibold">{t.category}</span>
+                  <div className="min-w-0">
+                    <span className="font-medium text-slate-900">{t.name}</span>
+                    <span className="text-[10px] text-slate-500 ml-1.5">
+                      · {t.sampleType}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-[11px] text-teal-700 font-semibold">{t.category}</span>
+                    <span className="text-[11px] font-mono font-bold text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded">
+                      {currencySymbol}{t.price.toFixed(0)}
+                    </span>
+                  </div>
                 </button>
               ))}
             </div>

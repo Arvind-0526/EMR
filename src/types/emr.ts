@@ -14,9 +14,86 @@ export type PatientStatus =
   | 'PHARMACY_READY'
   | 'FOLLOW_UP_SCHEDULED'
   | 'CLINICAL_COMPLETE'
+  | 'READY_FOR_CHECKOUT'
   | 'DISCHARGED'
   | 'CHECKED_OUT'
   | 'COMPLETED';
+
+export type PrintDocType =
+  | 'prescription'
+  | 'labReport'
+  | 'dischargeSummary'
+  | 'tokenSlip'
+  | 'pharmacyNote'
+  | 'consolidatedInvoice'
+  | 'paidLabSlip'
+  | 'referralSummary'
+  | 'recordsBundle';
+
+export type PaymentMethod = 'Cash' | 'Card' | 'UPI' | 'Insurance';
+
+export type BillChargeCategory = 'Consultation' | 'Procedure' | 'Laboratory' | 'Pharmacy';
+
+export type PaymentTransactionScope =
+  | 'CONSULTATION'
+  | 'LAB'
+  | 'PHARMACY'
+  | 'PROCEDURE'
+  | 'FULL_BALANCE'
+  | 'CUSTOM';
+
+export interface VisitPaymentTransaction {
+  id: string;
+  receiptNumber: string;
+  scope: PaymentTransactionScope;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  paidAt: string;
+  paidAtDisplay?: string;
+  collectedBy: string;
+  itemIds: string[];
+  sourceRefs?: string[];
+  note?: string;
+}
+
+export interface VisitBillLineItem {
+  id: string;
+  category: BillChargeCategory;
+  description: string;
+  quantity: number;
+  unitPrice: number;
+  totalPrice: number;
+  paidAmount?: number;
+  dueAmount?: number;
+  itemStatus?: 'Due' | 'Partial' | 'Paid';
+  serviceId?: string;
+  serviceCode?: string;
+  sourceRef?: string;
+  editable?: boolean;
+}
+
+export interface VisitBillingRecord {
+  invoiceNumber: string;
+  visitId?: string;
+  currencyCode: string;
+  currencySymbol: string;
+  items: VisitBillLineItem[];
+  consultationTotal: number;
+  procedureTotal: number;
+  labTotal: number;
+  pharmacyTotal: number;
+  grossTotal?: number;
+  discountAmount: number;
+  grandTotal: number;
+  paidTotal?: number;
+  balanceDue?: number;
+  payments?: VisitPaymentTransaction[];
+  paymentStatus: 'Unpaid' | 'Partial' | 'Paid';
+  paymentMethod: PaymentMethod;
+  paidAt?: string;
+  settledBy?: string;
+  notes?: string;
+}
 
 export type PharmacyOrderStatus =
   | 'NONE'
@@ -226,6 +303,7 @@ export interface ReferralDetails {
   reasons: string[];
   notes: string;
   referredAt: string;
+  referralMode?: 'INTERNAL' | 'EXTERNAL';
   status?: 'Pending' | 'Sent' | 'Accepted' | 'Completed';
   hospitalId?: string;
 }
@@ -382,6 +460,7 @@ export interface Patient {
     consultedBy: string;
   };
   timeline: TimelineEvent[];
+  billing?: VisitBillingRecord | null;
   pastVisits?: PastVisitRecord[];
   encounters?: PatientEncounter[];
   hospitalId?: string; // Tenant business isolation

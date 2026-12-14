@@ -462,9 +462,15 @@ export const PharmacyView: React.FC = () => {
                     )}
 
                     {isDispensed && (
-                      <span className="text-xs text-slate-500 font-medium flex items-center gap-1">
+                      <span className="text-xs text-emerald-700 font-semibold flex items-center gap-1">
                         <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                        <span>Dispensed & Handed to Patient</span>
+                        <span>
+                          {(pat.visitStatus || pat.status) === 'READY_FOR_CHECKOUT'
+                            ? 'Dispensed · Routed to Front Desk Check-Out'
+                            : (pat.visitStatus || pat.status) === 'IN_LAB'
+                            ? 'Dispensed · Lab Report Still Pending'
+                            : 'Dispensed & Handed to Patient'}
+                        </span>
                       </span>
                     )}
                   </div>

@@ -20,6 +20,8 @@ import {
 import { BillableService } from '../../types/admin';
 import { SearchableSelect } from '../common/SearchableSelect';
 
+const LAB_SEPARATED_CATEGORY_CODES = new Set(['laboratory', 'radiology']);
+
 type PendingTwoFactorAction =
   | { type: 'TOGGLE_STATUS'; service: BillableService }
   | { type: 'EDIT_SERVICE'; service: BillableService }
@@ -28,8 +30,8 @@ type PendingTwoFactorAction =
 const generateOtpCode = () => String(Math.floor(100000 + Math.random() * 900000));
 
 export const ServiceCatalogueView: React.FC = () => {
-  const { services, categories, settings, addService, updateService, toggleServiceStatus } = useAdmin();
-  const { currentUser } = useAuth();
+  const { services, categories, settings, addService, updateService, toggleServiceStatus, labTests } = useAdmin();
+  const { currentUser, navigate } = useAuth();
 
   const lockedCurrencyCode = settings.currencyCode || 'INR';
   const lockedCurrencySymbol = settings.currencySymbol || '₹';
@@ -59,7 +61,10 @@ export const ServiceCatalogueView: React.FC = () => {
   const [initialPrice, setInitialPrice] = useState(250);
   const [changeReason, setChangeReason] = useState('New hospital service item configuration');
 
-  const filteredServices = services.filter((s) => {
+  const generalCategories = categories.filter((c) => !LAB_SEPARATED_CATEGORY_CODES.has(c.code));
+  const generalServices = services.filter((s) => !LAB_SEPARATED_CATEGORY_CODES.has(s.categoryCode));
+
+  const filteredServices = generalServices.filter((s) => {
     const term = searchTerm.toLowerCase();
     const matchesSearch =
       s.name.toLowerCase().includes(term) ||
@@ -230,11 +235,11 @@ export const ServiceCatalogueView: React.FC = () => {
             <Tag className="w-5 h-5 text-blue-600" />
             <span>Service & Tariff Catalogue</span>
             <span className="text-xs px-2 py-0.5 rounded font-bold bg-slate-100 text-slate-700">
-              {services.length} Services
+              {generalServices.length} Services
             </span>
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            Common master catalogue for clinical consultations, laboratory investigations, radiology, and procedures (Phase 1 Specification · Section 3B).
+            Master catalogue for Doctor consultations, clinical procedures, registrations, and general hospital services.
           </p>
         </div>
 
@@ -263,6 +268,20 @@ export const ServiceCatalogueView: React.FC = () => {
         </div>
       )}
 
+      {/* Separated Lab Tests Callout */}
+      <div className="px-4 py-2.5 bg-teal-50/70 border border-teal-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="text-teal-900">
+          <strong>Lab &amp; Diagnostic Tests</strong> (Blood, Imaging/Scan, Urine, Cardiac, Hormonal, Microbiology) are managed in the dedicated <strong>Lab Tests</strong> module ({labTests.filter((lt) => lt.isActive).length} active tests).
+        </span>
+        <button
+          type="button"
+          onClick={() => navigate('/admin/lab-tests')}
+          className="px-2.5 py-1 text-[11px] font-bold text-teal-800 bg-white hover:bg-teal-100 border border-teal-300 rounded cursor-pointer"
+        >
+          Open Lab Tests Catalogue →
+        </button>
+      </div>
+
       {/* Filter and Search Bar */}
       <div className="bg-white border border-slate-200 rounded-lg p-3.5 shadow-2xs flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">
         <div className="relative flex-1 max-w-md">
@@ -284,7 +303,7 @@ export const ServiceCatalogueView: React.FC = () => {
               onChange={setSelectedCategory}
               options={[
                 { value: 'ALL', label: 'All Categories' },
-                ...categories.map((c) => ({ value: c.code, label: c.name })),
+                ...generalCategories.map((c) => ({ value: c.code, label: c.name })),
               ]}
               placeholder="Filter category..."
               className="w-44 px-2 py-1 bg-white border border-slate-200 rounded text-xs outline-none focus:border-blue-600"
@@ -603,7 +622,7 @@ export const ServiceCatalogueView: React.FC = () => {
                         setUnitLabel(cat.code === 'consultation' ? 'per consultation' : cat.code === 'laboratory' ? 'per test' : 'per service');
                       }
                     }}
-                    options={categories.map((c) => ({ value: c.id, label: c.name }))}
+                    options={generalCategories.map((c) => ({ value: c.id, label: c.name }))}
                     placeholder="Select or type category..."
                     required
                     className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded outline-none focus:border-blue-600"

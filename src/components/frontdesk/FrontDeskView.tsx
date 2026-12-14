@@ -12,36 +12,14 @@ import {
   AppointmentType,
   Patient,
   Doctor,
-  PharmacyOrderStatus,
 } from '../../types/emr';
 
-const getEffectivePharmacyStatus = (p: Patient): PharmacyOrderStatus => {
-  if (p.pharmacyStatus && p.pharmacyStatus !== 'NONE') return p.pharmacyStatus;
-  if (p.pharmacyOrder?.status && p.pharmacyOrder.status !== 'NONE') {
-    return p.pharmacyOrder.status;
-  }
-  if (p.status === 'PHARMACY_PENDING') return 'PHARMACY_PENDING';
-  if (p.status === 'PHARMACY_READY') return 'PHARMACY_READY';
-  return 'NONE';
-};
-
-const isPatientCheckedOut = (p: Patient): boolean => {
-  const visitStatus = p.visitStatus || p.status;
-  const pharmStatus = getEffectivePharmacyStatus(p);
-  if (visitStatus === 'CHECKED_OUT' || p.status === 'CHECKED_OUT') return true;
-  if (pharmStatus === 'PHARMACY_PENDING' || pharmStatus === 'PHARMACY_READY') {
-    return false;
-  }
-  if (pharmStatus === 'DISPENSED') {
-    return p.status === 'COMPLETED';
-  }
-  return (
-    visitStatus === 'DISCHARGED' ||
-    visitStatus === 'CLINICAL_COMPLETE' ||
-    p.status === 'DISCHARGED' ||
-    p.status === 'COMPLETED'
-  );
-};
+import {
+  getFrontDeskPatientLocation,
+  hasPendingLabOrders,
+  isReadyForCheckoutPatient,
+  isVisitClosedPatient,
+} from '../../utils/workflowTransitions';
 import {
   departmentsMatch,
   matchComplaintToDepartmentsAndDoctors,
@@ -56,7 +34,6 @@ import {
   Search,
   Users,
   LogIn,
-  Footprints,
   User,
   History,
   ChevronDown,
@@ -65,7 +42,6 @@ import {
   Ticket,
   Calendar,
   CalendarClock,
-  Siren,
   X,
   ArrowRight,
   Columns2,
@@ -74,8 +50,12 @@ import {
   Pencil,
   Save,
   Globe,
+  Receipt,
+  FlaskConical,
 } from 'lucide-react';
 import { PatientHistoryModal } from '../common/PatientHistoryModal';
+import { PatientPaymentDetailPanel } from './PatientPaymentDetailPanel';
+import { buildConsolidatedVisitBill, formatBillingAmount } from '../../utils/consolidatedBilling';
 import { AppointmentsManagerPanel, getAppointmentStatusBadgeClass } from './AppointmentsManagerPanel';
 import {
   formatTime12h,
@@ -92,6 +72,8 @@ import {
 interface FrontDeskViewProps {
   initialTab?: 'register' | 'queue' | 'appointments';
 }
+
+const isPatientCheckedOut = (p: Patient): boolean => isVisitClosedPatient(p);
 
 const QUICK_SYMPTOMS: { label: string; symptom: string }[] = [
   { label: 'Fever & Cold', symptom: 'Fever' },
@@ -120,9 +102,8 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
     setSelectedPatientId,
     setPrintDoc,
     findPatientsByPhone,
-    checkOutPatient,
   } = useEMR();
-  const { departments: hospitalDepartments, doctorProfiles } = useAdmin();
+  const { departments: hospitalDepartments, doctorProfiles, services, labTests, settings } = useAdmin();
 
   const openNurseTriage = (patientId: string) => {
     setSelectedPatientId(patientId);
@@ -147,6 +128,7 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
   );
   const [successPatient, setSuccessPatient] = useState<Patient | null>(null);
   const [historyModalPatient, setHistoryModalPatient] = useState<Patient | null>(null);
+  const [inlinePaymentPatientId, setInlinePaymentPatientId] = useState<string | null>(null);
   const [showAdditionalDemographics, setShowAdditionalDemographics] = useState(false);
 
   // Sync layout mode when sidebar route changes between Register/Dashboard, Appointments, and Patient Queue
@@ -165,7 +147,7 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
 
   // Queue Filter State
   const [queueFilter, setQueueFilter] = useState<
-    'ALL' | 'IN' | 'OUT' | 'WALKIN' | 'APPOINTMENT' | 'URGENT'
+    'ALL' | 'IN' | 'LAB' | 'CHECKOUT' | 'OUT' | 'WALKIN' | 'APPOINTMENT' | 'URGENT'
   >('IN');
   const [queueDoctorFilter, setQueueDoctorFilter] = useState<string>('ALL');
   const [queueSearchQuery, setQueueSearchQuery] = useState('');
@@ -717,9 +699,18 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
     resetIntakeForm();
   };
 
-  // Real-time KPI counts (decoupled pharmacy_status from visit_status)
+  // Real-time KPI counts
   const totalCount = patients.length;
   const inCount = patients.filter((p) => !isPatientCheckedOut(p)).length;
+  const labQueueCount = patients.filter(
+    (p) =>
+      !isPatientCheckedOut(p) &&
+      (p.status === 'IN_LAB' ||
+        p.status === 'LAB_ORDERED' ||
+        p.status === 'LAB_PROCESSING' ||
+        hasPendingLabOrders(p.consultation?.labOrders))
+  ).length;
+  const readyCheckoutCount = patients.filter((p) => isReadyForCheckoutPatient(p)).length;
   const outCount = patients.filter((p) => isPatientCheckedOut(p)).length;
   const walkInCount = patients.filter((p) => p.appointmentType === 'Walk-in').length;
   const appointmentCount = appointments.length > 0
@@ -745,6 +736,17 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
 
     if (queueFilter === 'IN') {
       list = list.filter((p) => !isPatientCheckedOut(p));
+    } else if (queueFilter === 'LAB') {
+      list = list.filter(
+        (p) =>
+          !isPatientCheckedOut(p) &&
+          (p.status === 'IN_LAB' ||
+            p.status === 'LAB_ORDERED' ||
+            p.status === 'LAB_PROCESSING' ||
+            hasPendingLabOrders(p.consultation?.labOrders))
+      );
+    } else if (queueFilter === 'CHECKOUT') {
+      list = list.filter((p) => isReadyForCheckoutPatient(p));
     } else if (queueFilter === 'OUT') {
       list = list.filter((p) => isPatientCheckedOut(p));
     } else if (queueFilter === 'WALKIN') {
@@ -775,102 +777,10 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
     return list;
   }, [patients, queueFilter, queueDoctorFilter, queueSearchQuery]);
 
-  const handleKpiClick = (targetFilter: 'IN' | 'OUT' | 'WALKIN' | 'APPOINTMENT' | 'URGENT') => {
+  const handleKpiClick = (
+    targetFilter: 'IN' | 'LAB' | 'CHECKOUT' | 'OUT' | 'WALKIN' | 'APPOINTMENT' | 'URGENT'
+  ) => {
     setQueueFilter((prev) => (prev === targetFilter ? 'ALL' : targetFilter));
-  };
-
-  // Status badge helper for readable queue cards (decoupled pharmacy & visit states)
-  const getStatusDisplay = (pat: Patient) => {
-    const pharmStatus = getEffectivePharmacyStatus(pat);
-    const visitStatus = pat.visitStatus || pat.status;
-
-    if (visitStatus === 'CHECKED_OUT' || pat.status === 'CHECKED_OUT') {
-      return {
-        label: 'Checked Out',
-        cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-      };
-    }
-
-    if (pharmStatus === 'PHARMACY_PENDING') {
-      return {
-        label: 'PHARMACY PENDING',
-        cls: 'bg-purple-50 text-purple-700 border-purple-200',
-      };
-    }
-
-    if (pharmStatus === 'PHARMACY_READY') {
-      return {
-        label: 'PHARMACY READY',
-        cls: 'bg-purple-50 text-purple-700 border-purple-200',
-      };
-    }
-
-    if (pharmStatus === 'DISPENSED' && pat.status !== 'COMPLETED') {
-      return {
-        label: 'Dispensed · Ready Check-Out',
-        cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-      };
-    }
-
-    switch (visitStatus) {
-      case 'DISCHARGED':
-      case 'CLINICAL_COMPLETE':
-      case 'COMPLETED':
-        return {
-          label: 'Checked Out',
-          cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-        };
-      case 'IN_CONSULTATION':
-        return {
-          label: 'In Consult',
-          cls: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-        };
-      case 'REFERRED_WAITING':
-        return {
-          label: 'Referred Waiting',
-          cls: 'bg-purple-50 text-purple-700 border-purple-200',
-        };
-      case 'WAITING_FOR_DOCTOR':
-        return {
-          label: 'Vitals Done',
-          cls: 'bg-blue-50 text-blue-700 border-blue-200',
-        };
-      case 'TRIAGE_IN_PROGRESS':
-        return {
-          label: 'In Triage',
-          cls: 'bg-indigo-50 text-indigo-700 border-indigo-200',
-        };
-      case 'WAITING_FOR_NURSE':
-      case 'REGISTERED':
-        return {
-          label: 'Waiting',
-          cls: 'bg-amber-50 text-amber-700 border-amber-200',
-        };
-      case 'IN_LAB':
-      case 'LAB_ORDERED':
-      case 'LAB_PROCESSING':
-        return {
-          label: 'In Lab',
-          cls: 'bg-teal-50 text-teal-700 border-teal-200',
-        };
-      case 'LAB_REPORT_READY':
-      case 'LAB_COMPLETED':
-        return {
-          label: 'Lab Report Ready',
-          cls: 'bg-amber-50 text-amber-800 border-amber-200',
-        };
-      case 'PHARMACY_PENDING':
-      case 'PHARMACY_READY':
-        return {
-          label: visitStatus.replace(/_/g, ' '),
-          cls: 'bg-purple-50 text-purple-700 border-purple-200',
-        };
-      default:
-        return {
-          label: visitStatus.replace(/_/g, ' '),
-          cls: 'bg-slate-100 text-slate-700 border-slate-200',
-        };
-    }
   };
 
   const getDoctorRoom = (doctorName: string) => {
@@ -878,23 +788,8 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
     return found?.room || '';
   };
 
-  const formatVitalsSnippet = (p: Patient): string | null => {
-    if (!p.vitals) return null;
-    const parts: string[] = [];
-    if (p.vitals.bpSystolic && p.vitals.bpDiastolic) {
-      parts.push(`BP ${p.vitals.bpSystolic}/${p.vitals.bpDiastolic}`);
-    }
-    if (p.vitals.temperature) {
-      parts.push(`Temp ${p.vitals.temperature}°F`);
-    }
-    if (p.vitals.spO2) {
-      parts.push(`SpO2 ${p.vitals.spO2}%`);
-    }
-    return parts.length > 0 ? parts.join(' · ') : null;
-  };
-
   const kpiCards: {
-    key: 'IN' | 'WALKIN' | 'APPOINTMENT' | 'OUT' | 'URGENT';
+    key: 'IN' | 'LAB' | 'CHECKOUT' | 'APPOINTMENT' | 'OUT';
     label: string;
     count: number;
     subtext: string;
@@ -906,74 +801,138 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
   }[] = [
     {
       key: 'IN',
-      label: 'Checked In (Active)',
+      label: 'Active Inside',
       count: inCount,
-      subtext: 'Inside OPD',
+      subtext: 'In Clinic',
       icon: LogIn,
       iconColor: 'text-blue-600',
-      subtextColor: 'text-blue-600',
+      subtextColor: 'text-slate-500',
       dotColor: 'bg-blue-600',
       activeBorder: 'border-blue-600 ring-2 ring-blue-500/15',
     },
     {
-      key: 'WALKIN',
-      label: 'Walk-in Queue',
-      count: walkInCount,
-      subtext: 'Unscheduled',
-      icon: Footprints,
-      iconColor: 'text-amber-500',
-      subtextColor: 'text-amber-600',
-      dotColor: 'bg-amber-500',
-      activeBorder: 'border-amber-500 ring-2 ring-amber-500/15',
+      key: 'LAB',
+      label: 'Lab & Pending Lab Pay',
+      count: labQueueCount,
+      subtext: 'Diagnostics',
+      icon: FlaskConical,
+      iconColor: 'text-teal-600',
+      subtextColor: 'text-slate-500',
+      dotColor: 'bg-teal-600',
+      activeBorder: 'border-teal-600 ring-2 ring-teal-500/15',
+    },
+    {
+      key: 'CHECKOUT',
+      label: 'Final Settlement',
+      count: readyCheckoutCount,
+      subtext: 'Ready to Exit',
+      icon: Receipt,
+      iconColor: 'text-emerald-600',
+      subtextColor: 'text-slate-500',
+      dotColor: 'bg-emerald-600',
+      activeBorder: 'border-emerald-600 ring-2 ring-emerald-500/15',
     },
     {
       key: 'APPOINTMENT',
       label: 'Appointments',
       count: appointmentCount,
-      subtext: 'Scheduled slots',
+      subtext: 'Scheduled',
       icon: CalendarClock,
-      iconColor: 'text-purple-600',
-      subtextColor: 'text-purple-600',
-      dotColor: 'bg-purple-600',
-      activeBorder: 'border-purple-600 ring-2 ring-purple-500/15',
+      iconColor: 'text-indigo-600',
+      subtextColor: 'text-slate-500',
+      dotColor: 'bg-indigo-600',
+      activeBorder: 'border-indigo-600 ring-2 ring-indigo-500/15',
     },
     {
       key: 'OUT',
-      label: 'Checked Out',
+      label: 'Completed',
       count: outCount,
-      subtext: 'Discharged',
+      subtext: 'Settled & Out',
       icon: CheckCircle2,
-      iconColor: 'text-emerald-600',
-      subtextColor: 'text-emerald-600',
-      dotColor: 'bg-emerald-600',
-      activeBorder: 'border-emerald-600 ring-2 ring-emerald-500/15',
-    },
-    {
-      key: 'URGENT',
-      label: 'Urgent / Priority',
-      count: urgentCount,
-      subtext: 'Fast-track',
-      icon: Siren,
-      iconColor: 'text-rose-600',
-      subtextColor: 'text-rose-600',
-      dotColor: 'bg-rose-600',
-      activeBorder: 'border-rose-500 ring-2 ring-rose-500/15',
+      iconColor: 'text-slate-600',
+      subtextColor: 'text-slate-500',
+      dotColor: 'bg-slate-500',
+      activeBorder: 'border-slate-700 ring-2 ring-slate-500/15',
     },
   ];
 
   const filterLabels: Record<typeof queueFilter, string> = {
     ALL: `All (${totalCount})`,
-    IN: `Checked In (${inCount})`,
-    OUT: `Checked Out (${outCount})`,
+    IN: `Active (${inCount})`,
+    LAB: `Lab (${labQueueCount})`,
+    CHECKOUT: `Settlement (${readyCheckoutCount})`,
+    OUT: `Completed (${outCount})`,
     WALKIN: `Walk-ins (${walkInCount})`,
     APPOINTMENT: `Appointments (${appointmentCount})`,
     URGENT: `Urgent (${urgentCount})`,
   };
 
+  const activeInlinePaymentPatient = inlinePaymentPatientId
+    ? patients.find((p) => p.id === inlinePaymentPatientId) || null
+    : null;
+
   return (
-    <div className="p-4 lg:p-5 space-y-4 max-w-[1600px] mx-auto">
-      {/* TOP 5-CARD KPI FILTER BAR (Single-click filtering right inside the 1-screen workspace) */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
+    <div className="p-4 lg:p-6 space-y-5 max-w-[1600px] mx-auto">
+      {/* CLEAN WORKSPACE HEADER & MODE TABS */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-bold text-slate-900 tracking-tight">
+            Front Desk Reception &amp; Billing
+          </h1>
+          <p className="text-xs text-slate-500 flex items-center gap-1.5 mt-0.5">
+            <Globe className="w-3.5 h-3.5 text-blue-600" />
+            <span>{hospNow.formattedDateTime}</span>
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl" role="tablist" aria-label="Front Desk Workspace Mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={layoutMode === 'split'}
+            onClick={() => setLayoutMode('split')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+              layoutMode === 'split'
+                ? 'bg-white text-slate-900 shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Columns2 className="w-3.5 h-3.5" />
+            <span>Registration &amp; Queue</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={layoutMode === 'appointments'}
+            onClick={() => setLayoutMode('appointments')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+              layoutMode === 'appointments'
+                ? 'bg-white text-slate-900 shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <CalendarClock className="w-3.5 h-3.5" />
+            <span>Appointments ({appointmentCount})</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={layoutMode === 'queue'}
+            onClick={() => setLayoutMode('queue')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+              layoutMode === 'queue'
+                ? 'bg-white text-slate-900 shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <List className="w-3.5 h-3.5" />
+            <span>All Visits ({totalCount})</span>
+          </button>
+        </div>
+      </div>
+
+      {/* TOP 5-CARD KPI FILTER BAR */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         {kpiCards.map((card) => {
           const Icon = card.icon;
           const isActive = queueFilter === card.key;
@@ -994,11 +953,11 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
                   <Icon className={`w-3.5 h-3.5 shrink-0 ${card.iconColor}`} />
                   <span className="truncate">{card.label}</span>
                 </div>
-                <div className="flex items-baseline gap-2 mt-1.5">
+                <div className="flex items-baseline gap-2 mt-1">
                   <span className="text-2xl font-bold text-slate-900 tabular-nums leading-none">
                     {card.count}
                   </span>
-                  <span className={`text-xs font-semibold truncate ${card.subtextColor}`}>
+                  <span className={`text-[11px] font-medium truncate ${card.subtextColor}`}>
                     {card.subtext}
                   </span>
                 </div>
@@ -1007,59 +966,6 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
             </button>
           );
         })}
-      </div>
-
-      {/* WORKSPACE MODE SWITCHER */}
-      <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-xl px-4 py-2 shadow-2xs">
-        <div className="flex items-center gap-1.5 flex-wrap" role="tablist" aria-label="Front Desk Workspace Mode">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={layoutMode === 'split'}
-            onClick={() => setLayoutMode('split')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-              layoutMode === 'split'
-                ? 'bg-blue-600 text-white shadow-2xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Columns2 className="w-3.5 h-3.5" />
-            <span>Intake & Live Queue</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={layoutMode === 'appointments'}
-            onClick={() => setLayoutMode('appointments')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-              layoutMode === 'appointments'
-                ? 'bg-blue-600 text-white shadow-2xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <CalendarClock className="w-3.5 h-3.5" />
-            <span>Appointments ({appointmentCount})</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={layoutMode === 'queue'}
-            onClick={() => setLayoutMode('queue')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-              layoutMode === 'queue'
-                ? 'bg-blue-600 text-white shadow-2xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <List className="w-3.5 h-3.5" />
-            <span>Full OPD Queue ({inCount})</span>
-          </button>
-        </div>
-
-        <div className="text-[11px] font-mono text-slate-500 flex items-center gap-1.5">
-          <Globe className="w-3.5 h-3.5 text-blue-600" />
-          <span>Hospital Clock: <strong className="text-slate-700">{hospNow.formattedDateTime}</strong></span>
-        </div>
       </div>
 
       {/* MAIN WORKSPACE: 1-Screen Split, Appointments Manager, or Full Queue Mode */}
@@ -1084,12 +990,9 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
             {/* Card Header with Visit Type Switcher */}
             <div className="px-5 py-3.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
-                <h1 className="text-base font-bold text-slate-900 tracking-tight truncate">
-                  Rapid Patient Intake & Check-In
-                </h1>
-                <span className="px-2 py-0.5 text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-200/70 rounded-md whitespace-nowrap shrink-0">
-                  1-Screen Flow
-                </span>
+                <h2 className="text-base font-bold text-slate-900 tracking-tight truncate">
+                  Patient Registration
+                </h2>
                 {existingPatientId && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-bold bg-amber-50 text-amber-800 border border-amber-200 rounded-md whitespace-nowrap">
                     <span>
@@ -1897,7 +1800,7 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
             <div className="flex items-center gap-2 min-w-0">
               <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" aria-hidden="true" />
               <h2 className="text-base font-bold text-slate-900 tracking-tight truncate">
-                Live OPD Queue & Floor Control
+                Live Patient Tracker
               </h2>
               <span className="px-2 py-0.5 text-xs font-bold font-mono tabular-nums bg-slate-100 text-slate-700 rounded-md shrink-0">
                 {filteredQueue.length}
@@ -1963,11 +1866,12 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
 
             <div className="flex items-center gap-1 flex-wrap">
               {(
-                ['ALL', 'IN', 'OUT', 'WALKIN', 'APPOINTMENT', 'URGENT'] as const
+                ['ALL', 'IN', 'LAB', 'CHECKOUT', 'OUT', 'WALKIN', 'URGENT'] as const
               ).map((key) => {
                 const active = queueFilter === key;
-                // In split mode, keep filter bar crisp by showing ALL + active chip (since KPI bar above handles the other 5)
-                if (layoutMode === 'split' && key !== 'ALL' && !active) return null;
+                if (layoutMode === 'split' && !['ALL', 'IN', 'LAB', 'CHECKOUT'].includes(key) && !active) {
+                  return null;
+                }
                 return (
                   <button
                     key={key}
@@ -1990,33 +1894,44 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
           <div className="divide-y divide-slate-100 max-h-[640px] overflow-y-auto">
             {filteredQueue.length > 0 ? (
               filteredQueue.map((pat, patIdx) => {
-                const effPharmStatus = getEffectivePharmacyStatus(pat);
-                const isAwaitingPharmacy =
-                  effPharmStatus === 'PHARMACY_PENDING' ||
-                  effPharmStatus === 'PHARMACY_READY';
-                const isCheckedOut = isPatientCheckedOut(pat);
-                const statusInfo = getStatusDisplay(pat);
-                const room = getDoctorRoom(pat.doctor);
-                const vitalsText = formatVitalsSnippet(pat);
-                const genderShort = pat.gender ? pat.gender.charAt(0).toUpperCase() : '';
-                const checkInTime =
-                  pat.checkedInAt ||
-                  (pat.registeredAt ? pat.registeredAt.split(' ').slice(1).join(' ') : '');
                 const needsTriage =
                   pat.status === 'WAITING_FOR_NURSE' ||
                   pat.status === 'REGISTERED' ||
                   pat.status === 'TRIAGE_IN_PROGRESS';
+                const isCheckedOut = isPatientCheckedOut(pat);
+                const isSelectedForPayment = inlinePaymentPatientId === pat.id;
+                const patBill = buildConsolidatedVisitBill({
+                  patient: pat,
+                  services,
+                  doctorProfiles,
+                  labTests,
+                  settings,
+                  existingBilling: pat.billing || null,
+                });
+                const locationInfo = getFrontDeskPatientLocation(pat, patBill);
+                const patBalanceDue =
+                  patBill.balanceDue ??
+                  Math.max(0, patBill.grandTotal - (patBill.paidTotal ?? 0));
+                const genderShort = pat.gender ? pat.gender.charAt(0).toUpperCase() : '';
+                const checkInTime =
+                  pat.checkedInAt ||
+                  (pat.registeredAt ? pat.registeredAt.split(' ').slice(1).join(' ') : '');
+                const room = getDoctorRoom(pat.doctor);
 
                 return (
                   <div
                     key={`${pat.id || 'pat'}-${patIdx}`}
-                    className="px-4 py-3.5 hover:bg-slate-50/70 transition-colors"
+                    onClick={() => setInlinePaymentPatientId(pat.id)}
+                    className={`px-4 py-3.5 transition-colors cursor-pointer ${
+                      isSelectedForPayment
+                        ? 'bg-blue-50/70 ring-1 ring-inset ring-blue-300'
+                        : 'hover:bg-slate-50/80'
+                    }`}
                   >
-                    {/* Top Row: Token + Patient & Doctor + Status/Time */}
+                    {/* Top Row: Token + Patient & Doctor + Stage & Balance */}
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-start gap-3 min-w-0">
-                        {/* Dark Token Badge */}
-                        <span className="px-2.5 py-1 bg-slate-900 text-white font-mono font-bold text-xs rounded-lg tabular-nums shrink-0 mt-0.5">
+                        <span className="px-2 py-1 bg-slate-900 text-white font-mono font-semibold text-xs rounded-lg tabular-nums shrink-0 mt-0.5">
                           #{pat.token}
                         </span>
 
@@ -2025,78 +1940,56 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
                             <span className="text-sm font-bold text-slate-900 truncate">
                               {pat.name}
                             </span>
-                            <span className="text-xs font-medium text-slate-500 tabular-nums">
-                              ({pat.age}
-                              {genderShort})
+                            <span className="text-xs text-slate-500 tabular-nums">
+                              ({pat.age}{genderShort})
                             </span>
-
                             {pat.priority === 'Urgent' && (
                               <span className="px-1.5 py-0.5 text-[10px] font-bold bg-rose-100 text-rose-700 rounded">
-                                URGENT
-                              </span>
-                            )}
-                            {pat.priority === 'Priority' && (
-                              <span className="px-1.5 py-0.5 text-[10px] font-bold bg-purple-100 text-purple-700 rounded">
-                                PRIORITY
-                              </span>
-                            )}
-                            {pat.appointmentType === 'Appointment' && (
-                              <span className="px-1.5 py-0.5 text-[10px] font-bold bg-indigo-100 text-indigo-700 rounded">
-                                BOOKED{pat.appointmentStatus ? ` · ${pat.appointmentStatus.toUpperCase()}` : ''}
+                                Urgent
                               </span>
                             )}
                             {pat.appointmentType === 'Emergency' && (
                               <span className="px-1.5 py-0.5 text-[10px] font-bold bg-rose-100 text-rose-700 rounded">
-                                EMERGENCY
+                                Emergency
                               </span>
                             )}
                           </div>
 
                           <div className="text-xs text-slate-600 mt-0.5 truncate">
-                            <span className="font-semibold text-blue-700">{pat.doctor}</span>
+                            <span className="font-medium text-blue-700">{pat.doctor}</span>
                             {room && <span className="text-slate-400"> · {room}</span>}
                             <span className="text-slate-400"> · </span>
-                            <span className="text-slate-600">
+                            <span>
                               {pat.symptoms && pat.symptoms.length > 0
                                 ? pat.symptoms.slice(0, 2).join(', ')
                                 : pat.department}
                             </span>
                           </div>
-
-                          {pat.appointmentType === 'Appointment' && pat.appointmentDate && pat.appointmentTime && (
-                            <div className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 bg-indigo-50 border border-indigo-200/80 text-indigo-800 font-mono text-[11px] font-semibold rounded">
-                              <CalendarClock className="w-3 h-3 shrink-0" />
-                              <span>
-                                {pat.appointmentDate} · {formatTime12h(pat.appointmentTime)} (
-                                {getTimezoneShortLabel(pat.appointmentTimezone || hospitalTimezone)})
-                              </span>
-                              {pat.appointmentStatus && (
-                                <span
-                                  className={`ml-1 px-1.5 py-0.2 rounded-full border text-[10px] font-sans font-bold ${getAppointmentStatusBadgeClass(
-                                    pat.appointmentStatus
-                                  )}`}
-                                >
-                                  {pat.appointmentStatus}
-                                </span>
-                              )}
-                            </div>
-                          )}
-
-                          {vitalsText && (
-                            <div className="mt-1.5 inline-block px-2 py-0.5 bg-emerald-50 border border-emerald-200/70 text-emerald-800 font-mono text-[11px] font-medium rounded tabular-nums">
-                              {vitalsText}
-                            </div>
-                          )}
                         </div>
                       </div>
 
-                      {/* Right Status & Check-in Time */}
                       <div className="text-right shrink-0 space-y-1">
-                        <span
-                          className={`inline-block px-2.5 py-0.5 text-[11px] font-semibold rounded-full border whitespace-nowrap ${statusInfo.cls}`}
-                        >
-                          {statusInfo.label}
-                        </span>
+                        <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[11px] font-semibold rounded-full border whitespace-nowrap ${locationInfo.badgeClass}`}
+                          >
+                            <span className={`w-1.5 h-1.5 rounded-full ${locationInfo.dotClass}`} />
+                            <span>{locationInfo.label}</span>
+                          </span>
+                          <span
+                            className={`inline-block px-2 py-0.5 text-[10px] font-bold rounded-full border whitespace-nowrap font-mono ${
+                              patBill.paymentStatus === 'Paid'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : patBill.paymentStatus === 'Partial'
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : 'bg-slate-100 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            {patBill.paymentStatus === 'Paid'
+                              ? 'Paid'
+                              : `Due ${formatBillingAmount(patBalanceDue, patBill.currencySymbol, patBill.currencyCode)}`}
+                          </span>
+                        </div>
                         <div className="text-[11px] text-slate-400 font-mono tabular-nums flex items-center justify-end gap-1">
                           <Clock className="w-3 h-3" />
                           <span>{pat.checkedOutAt ? `Out ${pat.checkedOutAt}` : checkInTime || 'Today'}</span>
@@ -2104,99 +1997,82 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
                       </div>
                     </div>
 
-                    {/* Bottom Row: Patient ID & Phone + Actions */}
+                    {/* Bottom Row: ID & Phone + Clean Contextual Action */}
                     <div className="mt-2.5 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-xs font-mono text-slate-500 tabular-nums">
-                        <span className="font-semibold text-slate-700">
+                        <span className="font-medium text-slate-700">
                           {pat.patientNumber || pat.id}
                         </span>
                         <span className="text-slate-300">·</span>
                         <span>{pat.phone}</span>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div
+                        className="flex items-center gap-1.5 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <button
                           type="button"
                           onClick={() => handleEditPatientRecord(pat)}
-                          className="p-1.5 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
-                          title="Edit Patient Profile (Address & Emergency Contact)"
+                          className="p-1.5 text-slate-400 hover:text-blue-700 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
+                          title="Edit Patient"
                           aria-label={`Edit ${pat.name}`}
                         >
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
-
                         <button
                           type="button"
                           onClick={() => setPrintDoc({ type: 'tokenSlip', patientId: pat.id })}
-                          className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
-                          title="Print Token Slip"
+                          className="p-1.5 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+                          title="Print Token"
                         >
                           <Printer className="w-3.5 h-3.5" />
                         </button>
-
                         <button
                           type="button"
                           onClick={() => setHistoryModalPatient(pat)}
-                          className="p-1.5 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
-                          title="View Medical History"
+                          className="p-1.5 text-slate-400 hover:text-blue-700 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
+                          title="Medical History"
                         >
                           <History className="w-3.5 h-3.5" />
                         </button>
 
-                        {!isCheckedOut && (
-                          <>
-                            {needsTriage ? (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={isAwaitingPharmacy}
-                                  onClick={() => checkOutPatient(pat.id)}
-                                  className="px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-emerald-700 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-200 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                                  title={
-                                    isAwaitingPharmacy
-                                      ? 'Check-Out blocked until Pharmacy marks order DISPENSED'
-                                      : 'Mark Patient Checked Out'
-                                  }
-                                >
-                                  {isAwaitingPharmacy ? 'Pending Pharmacy' : 'Check-Out'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => openNurseTriage(pat.id)}
-                                  className="px-3 py-1 text-xs font-semibold text-blue-700 bg-blue-50/70 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                                >
-                                  <span>Send to Triage</span>
-                                  <ArrowRight className="w-3 h-3" />
-                                </button>
-                              </>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => openNurseTriage(pat.id)}
-                                  className="px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-blue-700 hover:bg-blue-50 border border-slate-200 hover:border-blue-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                                >
-                                  Triage
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isAwaitingPharmacy}
-                                  onClick={() => checkOutPatient(pat.id)}
-                                  className="px-3 py-1 text-xs font-semibold text-blue-700 bg-blue-50/70 hover:bg-blue-100 border border-blue-200 disabled:bg-purple-50 disabled:text-purple-700 disabled:border-purple-200 disabled:cursor-not-allowed rounded-lg transition-colors inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                                  title={
-                                    isAwaitingPharmacy
-                                      ? 'Awaiting Pharmacy dispense before Check-Out'
-                                      : 'Mark Patient Checked Out (Departure)'
-                                  }
-                                >
-                                  <span>
-                                    {isAwaitingPharmacy ? 'Awaiting Pharmacy' : 'Check-Out'}
-                                  </span>
-                                  {!isAwaitingPharmacy && <ArrowRight className="w-3 h-3" />}
-                                </button>
-                              </>
-                            )}
-                          </>
+                        {locationInfo.key === 'PENDING_LAB_PAYMENT' ? (
+                          <button
+                            type="button"
+                            onClick={() => setInlinePaymentPatientId(pat.id)}
+                            className="px-3 py-1 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 rounded-lg inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                          >
+                            <FlaskConical className="w-3.5 h-3.5" />
+                            <span>Pay Lab &amp; Slip</span>
+                          </button>
+                        ) : isReadyForCheckoutPatient(pat) ? (
+                          <button
+                            type="button"
+                            onClick={() => setInlinePaymentPatientId(pat.id)}
+                            className="px-3 py-1 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                          >
+                            <Receipt className="w-3.5 h-3.5" />
+                            <span>Settle &amp; Check Out</span>
+                          </button>
+                        ) : needsTriage ? (
+                          <button
+                            type="button"
+                            onClick={() => openNurseTriage(pat.id)}
+                            className="px-3 py-1 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                          >
+                            <span>Send to Nurse</span>
+                            <ArrowRight className="w-3 h-3" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setInlinePaymentPatientId(pat.id)}
+                            className="px-3 py-1 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                          >
+                            <Receipt className="w-3.5 h-3.5 text-slate-500" />
+                            <span>{isCheckedOut ? 'Receipt & Records' : 'Details & Bill'}</span>
+                          </button>
                         )}
                       </div>
                     </div>
@@ -2252,6 +2128,41 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
           </div>
         </section>
       </div>
+      )}
+
+      {/* Slide-Over Patient Detail & Staged Billing Drawer */}
+      {activeInlinePaymentPatient && (
+        <div
+          className="fixed inset-0 z-40 flex justify-end bg-slate-900/35 backdrop-blur-[1px]"
+          onClick={() => setInlinePaymentPatientId(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Patient Visit and Billing Drawer"
+        >
+          <div
+            className="w-full max-w-2xl h-full bg-white shadow-2xl border-l border-slate-200 overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <PatientPaymentDetailPanel
+              patient={activeInlinePaymentPatient}
+              onClose={() => setInlinePaymentPatientId(null)}
+              variant="drawer"
+              onSendToTriage={(pid) => {
+                setInlinePaymentPatientId(null);
+                openNurseTriage(pid);
+              }}
+              onSendDirectToDoctor={(pid) => {
+                updatePatientStatus(
+                  pid,
+                  'WAITING_FOR_DOCTOR',
+                  'Appointment checked in directly to Doctor queue by Front Desk'
+                );
+                setUpdateFeedback('Patient routed directly to Doctor queue.');
+              }}
+              onOpenFullHistory={(pat) => setHistoryModalPatient(pat)}
+            />
+          </div>
+        </div>
       )}
 
       {/* Registration Success Modal (preserved existing flow) */}
@@ -2381,7 +2292,7 @@ export const FrontDeskView: React.FC<FrontDeskViewProps> = ({ initialTab = 'regi
         </div>
       )}
 
-      {/* Patient History Modal (preserved existing flow) */}
+      {/* Patient History Modal */}
       {historyModalPatient && (
         <PatientHistoryModal
           patient={historyModalPatient}

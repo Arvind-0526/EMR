@@ -39,7 +39,9 @@ const STATUS_STYLE: Record<string, string> = {
   PHARMACY_PENDING: 'bg-rose-50 text-rose-700 border-rose-200',
   PHARMACY_READY: 'bg-rose-50 text-rose-700 border-rose-200',
   FOLLOW_UP_SCHEDULED: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  READY_FOR_CHECKOUT: 'bg-blue-50 text-blue-700 border-blue-200',
   DISCHARGED: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  CHECKED_OUT: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   COMPLETED: 'bg-emerald-50 text-emerald-700 border-emerald-200',
 };
 

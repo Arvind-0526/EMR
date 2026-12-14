@@ -243,6 +243,12 @@ export const Sidebar: React.FC = () => {
             badge: null,
           },
           {
+            path: '/admin/lab-tests',
+            label: 'Lab Tests',
+            icon: FlaskConical,
+            badge: null,
+          },
+          {
             path: '/admin/pricing',
             label: 'Pricing Management',
             icon: TrendingUp,

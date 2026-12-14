@@ -35,7 +35,7 @@ import {
 export const AdminDashboard: React.FC = () => {
   const { users, currentUser, navigate, startRolePreview } = useAuth();
   const { patients, auditLogs, backendStatus, pharmacyInventory, hospitalTimezone } = useEMR();
-  const { departments, services, priceVersions, staffProfiles, loginEvents, isSyncing, syncWithBackend } = useAdmin();
+  const { departments, services, labTests, priceVersions, staffProfiles, loginEvents, isSyncing, syncWithBackend } = useAdmin();
 
   const todayYmd = getHospitalDateTimeParts(Date.now(), hospitalTimezone).dateStr;
   const activeStockBatches = pharmacyInventory.filter(
@@ -258,7 +258,7 @@ export const AdminDashboard: React.FC = () => {
           </span>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
           <button
             onClick={() => navigate('/admin/users')}
             className="p-3 border border-slate-200 hover:border-blue-500 hover:bg-blue-50/50 rounded-lg text-left transition-all group"
@@ -301,7 +301,18 @@ export const AdminDashboard: React.FC = () => {
           >
             <Tag className="w-5 h-5 text-teal-600 mb-2 group-hover:scale-110 transition-transform" />
             <div className="font-bold text-xs text-slate-900">Service Catalogue</div>
-            <div className="text-[10px] text-slate-500 mt-0.5">Consultations & Labs</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">Consultations &amp; General</div>
+          </button>
+
+          <button
+            onClick={() => navigate('/admin/lab-tests')}
+            className="p-3 border border-slate-200 hover:border-teal-500 hover:bg-teal-50/50 rounded-lg text-left transition-all group"
+          >
+            <FlaskConical className="w-5 h-5 text-teal-600 mb-2 group-hover:scale-110 transition-transform" />
+            <div className="font-bold text-xs text-slate-900">Lab Tests</div>
+            <div className="text-[10px] text-teal-700 font-semibold mt-0.5">
+              {labTests.filter((lt) => lt.isActive).length} Active Diagnostics
+            </div>
           </button>
 
           <button

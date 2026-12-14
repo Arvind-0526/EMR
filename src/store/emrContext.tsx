@@ -19,7 +19,13 @@ import {
   PatientStatus,
   AppointmentRecord,
   AppointmentStatus,
+  PrintDocType,
+  VisitBillingRecord,
+  PaymentMethod,
+  PaymentTransactionScope,
+  VisitPaymentTransaction,
 } from '../types/emr';
+import { recordPaymentOnBill } from '../utils/consolidatedBilling';
 import { INITIAL_PATIENTS, INITIAL_AUDIT_LOGS, INITIAL_NOTIFICATIONS } from '../data/initialData';
 import { DOCTORS_DATA } from '../data/doctors';
 import * as api from '../services/api';
@@ -42,6 +48,14 @@ import {
   mapPatientStatusToAppointmentStatus,
 } from './appointmentSync';
 import { deductInventoryForPrescription } from '../utils/prescriptionPricingEngine';
+import {
+  hasPendingLabOrders,
+  isPreConsultationStatus,
+  normalizeTimeTo24h,
+  resolveDoctorRouteTransition,
+  resolveLabUpdateTransition,
+  resolvePharmacyDispenseTransition,
+} from '../utils/workflowTransitions';
 
 interface EMRContextType {
   patients: Patient[];
@@ -63,8 +77,8 @@ interface EMRContextType {
   setFocusedAppointmentId: (id: string | null) => void;
   dismissAppointmentAlert: (appointmentOrPatientId: string) => void;
   auditLogs: AuditLog[];
-  printDoc: { type: 'prescription' | 'labReport' | 'dischargeSummary' | 'tokenSlip' | 'pharmacyNote'; patientId: string } | null;
-  setPrintDoc: (doc: { type: 'prescription' | 'labReport' | 'dischargeSummary' | 'tokenSlip' | 'pharmacyNote'; patientId: string } | null) => void;
+  printDoc: { type: PrintDocType; patientId: string } | null;
+  setPrintDoc: (doc: { type: PrintDocType; patientId: string } | null) => void;
   backendStatus: 'connected' | 'offline' | 'checking';
   checkBackendStatus: () => Promise<void>;
 
@@ -90,7 +104,19 @@ interface EMRContextType {
   updateAppointmentStatus: (appointmentId: string, status: AppointmentStatus, reason?: string) => AppointmentRecord | undefined;
   saveNurseVitals: (patientId: string, vitals: VitalsData, routeToDoctor?: boolean) => void;
   updatePatientHPI: (patientId: string, hpi: string) => void;
-  checkOutPatient: (patientId: string) => void;
+  savePatientBilling: (patientId: string, billing: VisitBillingRecord) => void;
+  recordPatientPayment: (
+    patientId: string,
+    billSnapshot: VisitBillingRecord,
+    params: {
+      scope: PaymentTransactionScope;
+      paymentMethod: PaymentMethod;
+      amount?: number;
+      itemIds?: string[];
+      note?: string;
+    }
+  ) => { updatedBill: VisitBillingRecord; transaction: VisitPaymentTransaction | null } | null;
+  checkOutPatient: (patientId: string, options?: { billing?: VisitBillingRecord; reason?: string }) => void;
   findPatientsByPhone: (phone: string) => Patient[];
   findPatientByIdOrNumber: (query: string) => Patient | undefined;
   saveDoctorConsultation: (
@@ -1816,8 +1842,116 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
-  // Check out patient (departure tracking — blocked while pharmacy order is still pending)
-  const checkOutPatient = (patientId: string) => {
+  // Persist consolidated bill draft on patient without closing visit yet
+  const savePatientBilling = (patientId: string, billing: VisitBillingRecord) => {
+    setPatients((prev) =>
+      prev.map((p) => {
+        if (p.id !== patientId || !belongsToHospital(p.hospitalId)) return p;
+        return { ...p, billing };
+      })
+    );
+    api.apiUpdatePatient(patientId, { billing }).catch(() => { });
+  };
+
+  // Record staged/partial Front Desk payment without altering clinical workflow status
+  const recordPatientPayment = (
+    patientId: string,
+    billSnapshot: VisitBillingRecord,
+    params: {
+      scope: PaymentTransactionScope;
+      paymentMethod: PaymentMethod;
+      amount?: number;
+      itemIds?: string[];
+      note?: string;
+    }
+  ) => {
+    const target = patients.find((p) => p.id === patientId && belongsToHospital(p.hospitalId));
+    if (!target) return null;
+
+    const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const staffActor = effectiveUser?.name || currentUser?.name || currentRole;
+
+    const { updatedBill, transaction } = recordPaymentOnBill(billSnapshot, {
+      scope: params.scope,
+      paymentMethod: params.paymentMethod,
+      collectedBy: staffActor,
+      amount: params.amount,
+      itemIds: params.itemIds,
+      note: params.note,
+      paidAtDisplay: timeStr,
+    });
+
+    if (!transaction) {
+      return { updatedBill, transaction: null };
+    }
+
+    const scopeLabel =
+      params.scope === 'LAB'
+        ? 'Laboratory Tests'
+        : params.scope === 'CONSULTATION'
+        ? 'Doctor Consultation'
+        : params.scope === 'PHARMACY'
+        ? 'Pharmacy Medications'
+        : params.scope === 'PROCEDURE'
+        ? 'Procedure / Service'
+        : params.scope === 'FULL_BALANCE'
+        ? 'Remaining Visit Balance'
+        : 'Partial Payment';
+
+    setPatients((prev) =>
+      prev.map((p) => {
+        if (p.id !== patientId || !belongsToHospital(p.hospitalId)) return p;
+        const updatedTimeline = [
+          ...p.timeline,
+          {
+            id: createTimelineId(),
+            time: timeStr,
+            title: `Front Desk Payment: ${scopeLabel}`,
+            description: `Collected ${updatedBill.currencySymbol}${transaction.amount.toFixed(
+              2
+            )} via ${transaction.paymentMethod} (Receipt ${transaction.receiptNumber}). Remaining balance: ${
+              updatedBill.currencySymbol
+            }${(updatedBill.balanceDue ?? 0).toFixed(2)}.`,
+            actor: staffActor,
+            role: 'Front Desk',
+            stage: 'Front Desk Billing',
+          },
+        ];
+        return {
+          ...p,
+          billing: updatedBill,
+          timeline: updatedTimeline,
+        };
+      })
+    );
+
+    addAuditLog(
+      'Front Desk Payment Collected',
+      `Receipt ${transaction.receiptNumber} (${scopeLabel}): ${updatedBill.currencySymbol}${transaction.amount.toFixed(
+        2
+      )} via ${transaction.paymentMethod}. Remaining balance: ${updatedBill.currencySymbol}${(
+        updatedBill.balanceDue ?? 0
+      ).toFixed(2)}.`,
+      target.id,
+      target.name
+    );
+    addNotification(
+      `Payment Recorded (${scopeLabel})`,
+      `${target.name}: ${updatedBill.currencySymbol}${transaction.amount.toFixed(2)} received (${
+        transaction.receiptNumber
+      }).`,
+      'success',
+      target.id
+    );
+    api.apiUpdatePatient(patientId, { billing: updatedBill }).catch(() => { });
+    return { updatedBill, transaction };
+  };
+
+  // Check out patient (Front Desk final settlement & exit — blocked while pharmacy order is still pending)
+  const checkOutPatient = (
+    patientId: string,
+    options?: { billing?: VisitBillingRecord; reason?: string }
+  ) => {
     const target = patients.find((p) => p.id === patientId && belongsToHospital(p.hospitalId));
     if (!target) return;
     const effPharm =
@@ -1839,6 +1973,41 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const nowIso = new Date().toISOString();
+    const staffActor = effectiveUser?.name || currentUser?.name || currentRole;
+    const isPreConsultDropOff = isPreConsultationStatus(target.visitStatus || target.status);
+    const baseBilling = options?.billing || target.billing || undefined;
+    let settledBilling: VisitBillingRecord | undefined;
+    if (baseBilling) {
+      const dueRemaining =
+        baseBilling.balanceDue ??
+        Math.max(0, baseBilling.grandTotal - (baseBilling.paidTotal || 0));
+      if (dueRemaining > 0 && !isPreConsultDropOff) {
+        const res = recordPaymentOnBill(baseBilling, {
+          scope: 'FULL_BALANCE',
+          paymentMethod: baseBilling.paymentMethod || 'Cash',
+          collectedBy: staffActor,
+          amount: dueRemaining,
+          note: 'Final settlement at Front Desk Check-Out',
+          paidAt: nowIso,
+          paidAtDisplay: timeStr,
+        });
+        settledBilling = {
+          ...res.updatedBill,
+          paymentStatus: 'Paid',
+          paidAt: nowIso,
+          settledBy: staffActor,
+        };
+      } else {
+        settledBilling = {
+          ...baseBilling,
+          paymentStatus: 'Paid',
+          paidAt: baseBilling.paidAt || nowIso,
+          settledBy: baseBilling.settledBy || staffActor,
+        };
+      }
+    }
+
     setPatients((prev) =>
       prev.map((p) => {
         if (p.id !== patientId || !belongsToHospital(p.hospitalId)) return p;
@@ -1847,26 +2016,53 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           {
             id: createTimelineId(),
             time: timeStr,
-            title: 'Patient Checked Out',
-            description: `Departure recorded at Front Desk at ${timeStr}.`,
-            actor: currentRole,
-            role: currentRole,
+            title: isPreConsultDropOff
+              ? 'Front Desk Early Drop-Off / Cancellation'
+              : 'Front Desk Payment Settled & Checked Out',
+            description: settledBilling
+              ? `Invoice ${settledBilling.invoiceNumber} settled via ${settledBilling.paymentMethod} (${settledBilling.currencySymbol}${settledBilling.grandTotal.toFixed(2)}). Records handed over and patient discharged at ${timeStr}.`
+              : options?.reason
+              ? `${options.reason} at ${timeStr}.`
+              : `Departure & final check-out completed at Front Desk at ${timeStr}.`,
+            actor: staffActor,
+            role: 'Front Desk',
             stage: 'Front Desk',
           },
         ];
         return {
           ...p,
           checkedOutAt: timeStr,
-          status: 'CHECKED_OUT',
-          visitStatus: 'CHECKED_OUT',
+          status: 'DISCHARGED',
+          visitStatus: 'DISCHARGED',
+          appointmentStatus: p.appointmentType === 'Appointment' ? 'Completed' : p.appointmentStatus,
+          billing: settledBilling !== undefined ? settledBilling : p.billing,
           timeline: updatedTimeline,
         };
       })
     );
-    addAuditLog('Patient Checked Out', `Patient departed hospital premises at ${timeStr}.`, target.id, target.name);
-    addNotification('Patient Departure', `${target.name} checked out at ${timeStr}.`, 'info', target.id);
-    syncClinicalStatusToAppointments(patientId, 'CHECKED_OUT', 'Patient checked out at Front Desk');
-    api.apiUpdatePatient(patientId, { status: 'CHECKED_OUT', visitStatus: 'CHECKED_OUT' }).catch(() => { });
+    addAuditLog(
+      'Front Desk Check-Out Completed',
+      settledBilling
+        ? `Settled invoice ${settledBilling.invoiceNumber} (${settledBilling.paymentMethod}: ${settledBilling.currencySymbol}${settledBilling.grandTotal.toFixed(2)}) and discharged patient at ${timeStr}.`
+        : options?.reason || `Patient checked out / discharged at Front Desk at ${timeStr}.`,
+      target.id,
+      target.name
+    );
+    addNotification(
+      'Patient Checked Out',
+      `${target.name} completed Front Desk check-out at ${timeStr}.`,
+      'success',
+      target.id
+    );
+    syncClinicalStatusToAppointments(patientId, 'DISCHARGED', 'Completed payment & check-out at Front Desk');
+    api
+      .apiUpdatePatient(patientId, {
+        status: 'DISCHARGED',
+        visitStatus: 'DISCHARGED',
+        checkedOutAt: timeStr,
+        ...(settledBilling ? { billing: settledBilling } : {}),
+      })
+      .catch(() => { });
   };
 
   // Multi-patient mobile lookup
@@ -1928,35 +2124,13 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       `CONS-${patientId}-${Date.now()}`;
     const resolvedDoctorId = data.doctorId || effectiveUser?.id || currentUser?.id;
     const nowIso = new Date().toISOString();
+    let computedRouteStatus: PatientStatus = patSnapshot?.visitStatus || patSnapshot?.status || 'IN_CONSULTATION';
 
     setPatients((prev) =>
       prev.map((p) => {
         if (p.id !== patientId || !belongsToHospital(p.hospitalId)) return p;
 
         const currentVisitStatus = p.visitStatus || p.status;
-        let nextVisitStatus: PatientStatus = currentVisitStatus;
-        if (nextRoute === 'DISCHARGE') {
-          nextVisitStatus = 'DISCHARGED';
-        } else if (nextRoute === 'LAB') {
-          nextVisitStatus = 'IN_LAB';
-        } else if (nextRoute === 'FOLLOW_UP') {
-          nextVisitStatus = 'FOLLOW_UP_SCHEDULED';
-        } else if (nextRoute === 'REFERRAL') {
-          nextVisitStatus = 'REFERRED_WAITING';
-        } else if (nextRoute === 'PHARMACY') {
-          if (
-            currentVisitStatus === 'WAITING_FOR_DOCTOR' ||
-            currentVisitStatus === 'LAB_REPORT_READY' ||
-            currentVisitStatus === 'LAB_COMPLETED' ||
-            currentVisitStatus === 'REFERRED_WAITING'
-          ) {
-            nextVisitStatus = 'IN_CONSULTATION';
-          }
-        } else if (nextRoute === 'NONE') {
-          if (currentVisitStatus === 'WAITING_FOR_DOCTOR') {
-            nextVisitStatus = 'IN_CONSULTATION';
-          }
-        }
 
         // Preserve locked prescriptions & pharmacy orders once sent to Pharmacy
         const isAlreadyPharmacyLocked = Boolean(
@@ -1965,10 +2139,15 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             (p.pharmacyStatus && p.pharmacyStatus !== 'NONE')
         );
         const incomingRx = data.prescriptions ?? p.consultation?.prescriptions ?? [];
+        const isExternalReferral =
+          nextRoute === 'REFERRAL' && data.referral?.referralMode === 'EXTERNAL';
         const shouldSendToPharmacyNow =
           !isAlreadyPharmacyLocked &&
           incomingRx.length > 0 &&
-          (nextRoute === 'PHARMACY' || nextRoute === 'DISCHARGE' || nextRoute === 'FOLLOW_UP');
+          (nextRoute === 'PHARMACY' ||
+            nextRoute === 'DISCHARGE' ||
+            nextRoute === 'FOLLOW_UP' ||
+            isExternalReferral);
 
         const finalPrescriptions = isAlreadyPharmacyLocked
           ? (p.pharmacyOrder?.items && p.pharmacyOrder.items.length > 0
@@ -1993,6 +2172,16 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? 'PHARMACY_PENDING'
           : p.pharmacyStatus || 'NONE';
 
+        const effectiveLabOrders = data.labOrders ?? p.consultation?.labOrders ?? [];
+        const nextVisitStatus = resolveDoctorRouteTransition({
+          currentVisitStatus,
+          nextRoute,
+          nextPharmacyStatus,
+          referralMode: data.referral?.referralMode || 'INTERNAL',
+          hasPendingLabs: hasPendingLabOrders(effectiveLabOrders),
+        });
+        computedRouteStatus = nextVisitStatus;
+
         const nextPharmacyOrder = isAlreadyPharmacyLocked
           ? p.pharmacyOrder || {
               id: `PO-${p.id}-${resolvedConsultId}`,
@@ -2013,16 +2202,18 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
           : p.pharmacyOrder ?? null;
 
+        const isInternalReferral =
+          nextRoute === 'REFERRAL' && data.referral?.referralMode !== 'EXTERNAL';
         const nextDoctor =
-          nextRoute === 'REFERRAL' && data.referral?.specialistName
+          isInternalReferral && data.referral?.specialistName
             ? data.referral.specialistName
             : p.doctor;
         const nextDepartment =
-          nextRoute === 'REFERRAL' && data.referral?.department
+          isInternalReferral && data.referral?.department
             ? data.referral.department
             : p.department;
         const nextAssignedDoctorId =
-          nextRoute === 'REFERRAL' && data.referral?.specialistId
+          isInternalReferral && data.referral?.specialistId
             ? data.referral.specialistId
             : p.assignedDoctorId;
 
@@ -2075,12 +2266,20 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     ? 'REFERRAL'
                     : 'FOLLOW_UP';
 
-        // Find active encounter index or create new
+        // Find active encounter index or create new (preserve prior specialist encounters on referrals)
+        const currentDoctorNameNorm = (data.doctor || p.doctor || '').trim().toLowerCase();
         let activeIdx = currentEncounters.findIndex(
-          (e) => e.disposition === 'IN_CONSULTATION'
+          (e) =>
+            e.disposition === 'IN_CONSULTATION' ||
+            e.disposition === 'LAB'
         );
         if (activeIdx === -1 && currentEncounters.length > 0) {
-          activeIdx = currentEncounters.length - 1;
+          const lastEnc = currentEncounters[currentEncounters.length - 1];
+          const sameDoctor =
+            lastEnc.doctorName.trim().toLowerCase() === currentDoctorNameNorm;
+          if (lastEnc.disposition !== 'REFERRAL' && sameDoctor) {
+            activeIdx = currentEncounters.length - 1;
+          }
         }
 
         const encounterPayload: PatientEncounter = {
@@ -2175,24 +2374,58 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addNotification('New Lab Order', `Lab investigations ordered for ${pat.name}.`, 'info', pat.id);
       } else if (nextRoute === 'REFERRAL' && data.referral) {
         addNotification(
-          'Specialist Referral Issued',
-          `${pat.name} referred to ${data.referral.department}${data.referral.specialistName ? ` · ${data.referral.specialistName}` : ''
-          }.`,
+          data.referral.referralMode === 'EXTERNAL'
+            ? 'External Referral Ready for Check-Out'
+            : 'Internal Specialist Referral',
+          data.referral.referralMode === 'EXTERNAL'
+            ? `${pat.name} cleared for Front Desk check-out & referral letter handover (${data.referral.department}).`
+            : `${pat.name} transferred to ${data.referral.specialistName || data.referral.department} (${data.referral.department}) queue.`,
           'info',
+          pat.id
+        );
+      } else if (nextRoute === 'FOLLOW_UP' && data.followUp) {
+        const fuTime24 = normalizeTimeTo24h(data.followUp.time);
+        const fuApptId = `APPT-FU-${pat.id}-${resolvedConsultId.replace(/[^A-Za-z0-9]/g, '').slice(-8)}`;
+        const followUpAppt: AppointmentRecord = {
+          id: fuApptId,
+          hospitalId: pat.hospitalId || currentHospitalId,
+          patientId: pat.id,
+          patientNumber: pat.patientNumber || pat.id,
+          patientName: pat.name,
+          phone: pat.phone,
+          department: pat.department,
+          doctor: data.followUp.doctor || pat.doctor,
+          appointmentDate: data.followUp.date,
+          appointmentTime: fuTime24,
+          timezone: data.followUp.timezone || hospitalTimezone,
+          scheduledAtUtc:
+            zonedDateTimeToUtcIso(
+              data.followUp.date,
+              fuTime24,
+              data.followUp.timezone || hospitalTimezone
+            ) || new Date().toISOString(),
+          status: 'Scheduled',
+          priority: pat.priority || 'Normal',
+          symptoms: [data.followUp.reason || 'Follow-Up Visit'],
+          notes: data.followUp.instructions || data.followUp.bringCheckNote || '',
+          previousScheduleHistory: [],
+          createdAt: nowIso,
+          createdBy: data.followUp.doctor || pat.doctor || 'Doctor',
+        };
+        setAppointments((prev) => deduplicateById([followUpAppt, ...prev]));
+        api.apiCreateAppointment(followUpAppt).catch(() => { });
+      }
+
+      if (computedRouteStatus === 'READY_FOR_CHECKOUT') {
+        addNotification(
+          'Ready for Front Desk Check-Out',
+          `${pat.name} (${pat.token}) completed clinical care and is ready at Front Desk for billing & check-out.`,
+          'success',
           pat.id
         );
       }
     }
-    const syncedConsultationStatus: PatientStatus =
-      nextRoute === 'DISCHARGE'
-        ? 'DISCHARGED'
-        : nextRoute === 'FOLLOW_UP'
-          ? 'FOLLOW_UP_SCHEDULED'
-          : nextRoute === 'LAB'
-            ? 'IN_LAB'
-            : nextRoute === 'REFERRAL'
-              ? 'REFERRED_WAITING'
-              : 'IN_CONSULTATION';
+    const syncedConsultationStatus: PatientStatus = computedRouteStatus;
     syncClinicalStatusToAppointments(patientId, syncedConsultationStatus, `Doctor consultation (${nextRoute})`);
     api
       .apiSaveConsultation(
@@ -2320,6 +2553,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           pharmacyStatus: 'NONE',
           activeVisitId: `CONS-${p.id}-${Date.now()}`,
           pharmacyOrder: null,
+          billing: null,
           doctor: assignedDoc,
           consultation: freshConsultation,
           encounters: updatedEncounters,
@@ -2523,11 +2757,9 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setPatients((prev) =>
         prev.map((p) => {
           if (p.id !== patientId || !belongsToHospital(p.hospitalId)) return p;
-          const currentVisit = p.visitStatus || p.status;
-          const preservedVisitStatus: PatientStatus =
-            currentVisit === 'PHARMACY_PENDING' || currentVisit === 'PHARMACY_READY'
-              ? 'DISCHARGED'
-              : currentVisit;
+          const preservedVisitStatus = resolvePharmacyDispenseTransition({
+            hasPendingLabs: hasPendingLabOrders(p.consultation?.labOrders),
+          });
           const updatedTimeline = [
             ...p.timeline,
             {
@@ -2578,8 +2810,20 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               .map((d) => `${d.medicineName} [${d.batchNumber}] ${d.previousStock} -> ${d.remainingStock} ${d.unitType}`)
               .join('; ')}.`
           : '';
-      addAuditLog('Prescription Dispensed', `Prescription marked as Dispensed.${deductionAuditNote}`, pat.id, pat.name);
-      addNotification('Medicines Dispensed', `Medicines dispensed to ${pat.name}. Ready for Front Desk Check-Out.`, 'success', pat.id);
+      const postDispenseHasLabs = hasPendingLabOrders(pat.consultation?.labOrders);
+      const postDispenseStatus = resolvePharmacyDispenseTransition({
+        hasPendingLabs: postDispenseHasLabs,
+      });
+      addAuditLog('Prescription Dispensed', `Prescription marked as Dispensed (${postDispenseStatus}).${deductionAuditNote}`, pat.id, pat.name);
+      addNotification(
+        postDispenseHasLabs ? 'Medicines Dispensed (Lab Pending)' : 'Ready for Front Desk Check-Out',
+        postDispenseHasLabs
+          ? `Medicines dispensed to ${pat.name}. Diagnostic lab results still pending.`
+          : `Medicines dispensed to ${pat.name}. Routed to Front Desk for consolidated billing & check-out.`,
+        'success',
+        pat.id
+      );
+      syncClinicalStatusToAppointments(patientId, postDispenseStatus, 'Pharmacy dispensed prescription');
 
       return { success: true };
     } finally {
@@ -2613,7 +2857,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         // Determine patient stage for the active visit
         const anyPending = updatedOrders.some((o) => o.status !== 'Completed');
-        const nextStatus: PatientStatus = anyPending ? 'IN_LAB' : 'LAB_REPORT_READY';
+        const nextStatus: PatientStatus = resolveLabUpdateTransition(anyPending);
 
         const updatedTimeline = [
           ...p.timeline,
@@ -2660,10 +2904,14 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // 7. Follow-up Scheduler
   const schedulePatientFollowUp = (patientId: string, followUp: FollowUpDetails) => {
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    let resolvedStatus: PatientStatus = 'READY_FOR_CHECKOUT';
 
     setPatients((prev) =>
       prev.map((p) => {
         if (p.id !== patientId || !belongsToHospital(p.hospitalId) || !p.consultation) return p;
+        const hasOpenPharm =
+          p.pharmacyStatus === 'PHARMACY_PENDING' || p.pharmacyStatus === 'PHARMACY_READY';
+        resolvedStatus = hasOpenPharm ? 'PHARMACY_PENDING' : 'READY_FOR_CHECKOUT';
 
         const updatedTimeline = [
           ...p.timeline,
@@ -2671,7 +2919,7 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             id: createTimelineId(),
             time: timeStr,
             title: 'Follow-up Scheduled',
-            description: `Next visit scheduled on ${followUp.date} at ${followUp.time} with ${followUp.doctor}. Reason: ${followUp.reason}`,
+            description: `Next visit scheduled on ${followUp.date} at ${followUp.time} with ${followUp.doctor}. Reason: ${followUp.reason}. Routed for Front Desk check-out.`,
             actor: followUp.doctor || currentRole,
             role: 'Doctor',
             stage: 'Follow-up',
@@ -2680,7 +2928,8 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         return {
           ...p,
-          status: 'FOLLOW_UP_SCHEDULED',
+          status: resolvedStatus,
+          visitStatus: resolvedStatus,
           consultation: {
             ...p.consultation,
             followUp,
@@ -2693,25 +2942,30 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const pat = patients.find((p) => p.id === patientId && belongsToHospital(p.hospitalId));
     if (pat) {
       addAuditLog('Follow-up Booked', `Booked for ${followUp.date} with ${followUp.doctor}.`, pat.id, pat.name);
-      addNotification('Follow-up Scheduled', `Follow-up booked for ${pat.name} on ${followUp.date}.`, 'info', pat.id);
+      addNotification('Follow-up Scheduled · Ready for Check-Out', `Follow-up booked for ${pat.name} on ${followUp.date}. Routed to Front Desk check-out.`, 'info', pat.id);
     }
+    syncClinicalStatusToAppointments(patientId, resolvedStatus, 'Follow-up scheduled; routed to Front Desk');
   };
 
-  // 8. Discharge Workflow
+  // 8. Discharge Workflow (routes back to Front Desk READY_FOR_CHECKOUT)
   const dischargePatientSummary = (patientId: string, discharge: DischargeDetails) => {
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    let resolvedStatus: PatientStatus = 'READY_FOR_CHECKOUT';
 
     setPatients((prev) =>
       prev.map((p) => {
         if (p.id !== patientId || !belongsToHospital(p.hospitalId) || !p.consultation) return p;
+        const hasOpenPharm =
+          p.pharmacyStatus === 'PHARMACY_PENDING' || p.pharmacyStatus === 'PHARMACY_READY';
+        resolvedStatus = hasOpenPharm ? 'PHARMACY_PENDING' : 'READY_FOR_CHECKOUT';
 
         const updatedTimeline = [
           ...p.timeline,
           {
             id: createTimelineId(),
             time: timeStr,
-            title: 'Patient Discharged Home',
-            description: `Condition: ${discharge.dischargeCondition}. Care summary generated.`,
+            title: 'Clinical Discharge Ready · Sent to Front Desk',
+            description: `Condition: ${discharge.dischargeCondition}. Routed to Front Desk for consolidated billing & final check-out.`,
             actor: discharge.dischargedBy || currentRole,
             role: 'Doctor',
             stage: 'Discharge',
@@ -2720,7 +2974,8 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         return {
           ...p,
-          status: 'DISCHARGED',
+          status: resolvedStatus,
+          visitStatus: resolvedStatus,
           consultation: {
             ...p.consultation,
             discharge,
@@ -2732,10 +2987,10 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const pat = patients.find((p) => p.id === patientId && belongsToHospital(p.hospitalId));
     if (pat) {
-      addAuditLog('Patient Discharged', `Discharge summary finalized (${discharge.dischargeCondition}).`, pat.id, pat.name);
-      addNotification('Patient Discharged', `${pat.name} has been safely discharged home.`, 'success', pat.id);
+      addAuditLog('Clinical Care Completed', `Discharge summary prepared (${discharge.dischargeCondition}); routed to Front Desk.`, pat.id, pat.name);
+      addNotification('Ready for Check-Out', `${pat.name} completed consultation and is ready at Front Desk for billing & check-out.`, 'success', pat.id);
     }
-    syncClinicalStatusToAppointments(patientId, 'DISCHARGED', 'Patient discharged home');
+    syncClinicalStatusToAppointments(patientId, resolvedStatus, 'Clinical care completed; routed to Front Desk');
   };
 
   // Strict Tenant-Scoped Reset: only clears records belonging to the active hospital business
@@ -2820,6 +3075,8 @@ export const EMRProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateAppointmentStatus,
         saveNurseVitals,
         updatePatientHPI,
+        savePatientBilling,
+        recordPatientPayment,
         checkOutPatient,
         findPatientsByPhone,
         findPatientByIdOrNumber,

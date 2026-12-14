@@ -1,22 +1,36 @@
 import { LabTestResultField } from '../types/emr';
+import { LabTestCategory } from '../types/admin';
 
 export interface LabTestCatalogItem {
   id: string;
+  testCode: string;
   name: string;
-  category: 'Blood Tests' | 'Urine Tests' | 'Imaging' | 'Cardiac' | 'Hormonal' | 'Microbiology';
+  category: LabTestCategory;
   description: string;
   sampleRequired: string;
+  defaultPrice: number;
   turnaroundTime: string;
   defaultParameters: LabTestResultField[];
 }
 
+export const LAB_TEST_CATEGORIES: LabTestCategory[] = [
+  'Blood',
+  'Imaging / Scan',
+  'Urine',
+  'Cardiac',
+  'Hormonal',
+  'Microbiology',
+];
+
 export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   {
     id: 'LAB-CBC',
+    testCode: 'LAB-CBC',
     name: 'Complete Blood Count (CBC)',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: 'Measures RBC, WBC, Hemoglobin, Hematocrit, and Platelets',
-    sampleRequired: 'Whole Blood (EDTA)',
+    sampleRequired: 'Blood (Whole Blood - EDTA)',
+    defaultPrice: 350,
     turnaroundTime: '2 hours',
     defaultParameters: [
       { name: 'Hemoglobin', value: '13.8', unit: 'g/dL', refRange: '13.0 - 17.0', status: 'Normal' },
@@ -28,10 +42,12 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   },
   {
     id: 'LAB-FBS',
+    testCode: 'LAB-FBS',
     name: 'Fasting Blood Sugar (FBS)',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: 'Evaluates glucose level after 8-10 hours overnight fasting',
-    sampleRequired: 'Fluoride Plasma',
+    sampleRequired: 'Blood (Fluoride Plasma)',
+    defaultPrice: 150,
     turnaroundTime: '1 hour',
     defaultParameters: [
       { name: 'Fasting Glucose', value: '94', unit: 'mg/dL', refRange: '70 - 99', status: 'Normal' },
@@ -39,10 +55,12 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   },
   {
     id: 'LAB-PPBS',
+    testCode: 'LAB-PPBS',
     name: 'Post Prandial Blood Sugar (PPBS)',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: 'Evaluates glucose level 2 hours after a meal',
-    sampleRequired: 'Fluoride Plasma',
+    sampleRequired: 'Blood (Fluoride Plasma)',
+    defaultPrice: 150,
     turnaroundTime: '1 hour',
     defaultParameters: [
       { name: 'PP Blood Glucose', value: '132', unit: 'mg/dL', refRange: '< 140', status: 'Normal' },
@@ -50,10 +68,12 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   },
   {
     id: 'LAB-HBA1C',
+    testCode: 'LAB-HBA1C',
     name: 'Glycated Hemoglobin (HbA1c)',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: '3-month average blood glucose control',
-    sampleRequired: 'Whole Blood (EDTA)',
+    sampleRequired: 'Blood (Whole Blood - EDTA)',
+    defaultPrice: 550,
     turnaroundTime: '2 hours',
     defaultParameters: [
       { name: 'HbA1c', value: '5.6', unit: '%', refRange: '< 5.7 (Normal), 5.7-6.4 (Prediabetes)', status: 'Normal' },
@@ -62,10 +82,12 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   },
   {
     id: 'LAB-CRP',
+    testCode: 'LAB-CRP',
     name: 'C-Reactive Protein (CRP) Quantitative',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: 'High sensitivity marker of acute inflammation or infection',
-    sampleRequired: 'Serum',
+    sampleRequired: 'Blood (Serum)',
+    defaultPrice: 450,
     turnaroundTime: '2 hours',
     defaultParameters: [
       { name: 'CRP Quantitative', value: '3.2', unit: 'mg/L', refRange: '< 5.0', status: 'Normal' },
@@ -73,10 +95,12 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   },
   {
     id: 'LAB-ESR',
+    testCode: 'LAB-ESR',
     name: 'Erythrocyte Sedimentation Rate (ESR)',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: 'Non-specific marker for systemic inflammation',
-    sampleRequired: 'Sodium Citrate Blood',
+    sampleRequired: 'Blood (Sodium Citrate)',
+    defaultPrice: 180,
     turnaroundTime: '1 hour',
     defaultParameters: [
       { name: 'ESR (1st Hour)', value: '12', unit: 'mm/hr', refRange: '0 - 15', status: 'Normal' },
@@ -84,10 +108,12 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   },
   {
     id: 'LAB-KFT',
+    testCode: 'LAB-KFT',
     name: 'Kidney Function Test (KFT / RFT)',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: 'Evaluates renal health including Urea and Creatinine',
-    sampleRequired: 'Serum',
+    sampleRequired: 'Blood (Serum)',
+    defaultPrice: 650,
     turnaroundTime: '2 hours',
     defaultParameters: [
       { name: 'Serum Creatinine', value: '0.9', unit: 'mg/dL', refRange: '0.6 - 1.2', status: 'Normal' },
@@ -98,10 +124,12 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   },
   {
     id: 'LAB-LFT',
+    testCode: 'LAB-LFT',
     name: 'Liver Function Test (LFT)',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: 'Evaluates liver enzymes, Bilirubin, and Albumin',
-    sampleRequired: 'Serum',
+    sampleRequired: 'Blood (Serum)',
+    defaultPrice: 700,
     turnaroundTime: '3 hours',
     defaultParameters: [
       { name: 'Total Bilirubin', value: '0.8', unit: 'mg/dL', refRange: '0.2 - 1.2', status: 'Normal' },
@@ -114,10 +142,12 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   },
   {
     id: 'LAB-LIPID',
+    testCode: 'LAB-LIPID',
     name: 'Lipid Profile (Complete)',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: 'Total Cholesterol, HDL, LDL, Triglycerides',
-    sampleRequired: 'Serum (Fasting 12h)',
+    sampleRequired: 'Blood (Fasting Serum)',
+    defaultPrice: 650,
     turnaroundTime: '3 hours',
     defaultParameters: [
       { name: 'Total Cholesterol', value: '184', unit: 'mg/dL', refRange: '< 200', status: 'Normal' },
@@ -127,11 +157,28 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
     ],
   },
   {
+    id: 'LAB-THYROID',
+    testCode: 'LAB-THYROID',
+    name: 'Thyroid Profile (T3, T4, TSH)',
+    category: 'Hormonal',
+    description: 'Comprehensive thyroid panel measuring Total T3, T4, and TSH',
+    sampleRequired: 'Blood (Serum)',
+    defaultPrice: 600,
+    turnaroundTime: '3 hours',
+    defaultParameters: [
+      { name: 'Total T3', value: '115', unit: 'ng/dL', refRange: '80 - 200', status: 'Normal' },
+      { name: 'Total T4', value: '7.8', unit: 'µg/dL', refRange: '5.1 - 14.1', status: 'Normal' },
+      { name: 'TSH Ultrasensitive', value: '2.45', unit: 'µIU/mL', refRange: '0.45 - 4.50', status: 'Normal' },
+    ],
+  },
+  {
     id: 'LAB-TSH',
+    testCode: 'LAB-TSH',
     name: 'Thyroid Stimulating Hormone (TSH)',
     category: 'Hormonal',
     description: 'Primary screening test for thyroid dysfunction',
-    sampleRequired: 'Serum',
+    sampleRequired: 'Blood (Serum)',
+    defaultPrice: 350,
     turnaroundTime: '3 hours',
     defaultParameters: [
       { name: 'TSH Ultrasensitive', value: '2.45', unit: 'µIU/mL', refRange: '0.45 - 4.50', status: 'Normal' },
@@ -139,10 +186,12 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   },
   {
     id: 'LAB-URINE',
+    testCode: 'LAB-URINE',
     name: 'Urine Routine & Microscopic Examination',
-    category: 'Urine Tests',
+    category: 'Urine',
     description: 'Physical, chemical, and microscopic analysis of urine',
-    sampleRequired: 'Clean Catch Midstream Urine',
+    sampleRequired: 'Urine',
+    defaultPrice: 200,
     turnaroundTime: '1 hour',
     defaultParameters: [
       { name: 'Urine Color', value: 'Pale Yellow', unit: '', refRange: 'Pale Yellow to Amber', status: 'Normal' },
@@ -156,10 +205,12 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   },
   {
     id: 'LAB-DENGUE',
+    testCode: 'LAB-DENGUE',
     name: 'Dengue NS1 Antigen & IgM/IgG Duo',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: 'Early detection of acute dengue viral infection',
-    sampleRequired: 'Serum',
+    sampleRequired: 'Blood (Serum)',
+    defaultPrice: 900,
     turnaroundTime: '1 hour',
     defaultParameters: [
       { name: 'Dengue NS1 Antigen', value: 'Negative', unit: '', refRange: 'Negative', status: 'Normal' },
@@ -169,10 +220,12 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
   },
   {
     id: 'LAB-WIDAL',
+    testCode: 'LAB-WIDAL',
     name: 'Widal Slide Agglutination Test (Typhoid)',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: 'Detects antibodies against Salmonella enterica serotypes',
-    sampleRequired: 'Serum',
+    sampleRequired: 'Blood (Serum)',
+    defaultPrice: 300,
     turnaroundTime: '2 hours',
     defaultParameters: [
       { name: 'S. Typhi (O)', value: '< 1:80', unit: 'Titer', refRange: '< 1:80 (Negative)', status: 'Normal' },
@@ -180,11 +233,26 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
     ],
   },
   {
+    id: 'LAB-SWAB-CS',
+    testCode: 'LAB-SWAB-CS',
+    name: 'Throat / Nasal Swab Culture & Sensitivity',
+    category: 'Microbiology',
+    description: 'Microbial culture and antibiotic sensitivity testing',
+    sampleRequired: 'Swab',
+    defaultPrice: 550,
+    turnaroundTime: '24 hours',
+    defaultParameters: [
+      { name: 'Culture Organism', value: 'No pathogenic growth isolated', unit: '', refRange: 'Normal flora', status: 'Normal' },
+    ],
+  },
+  {
     id: 'LAB-XRAY-CHEST',
+    testCode: 'LAB-XRAY-CHEST',
     name: 'Chest X-Ray (PA View)',
-    category: 'Imaging',
+    category: 'Imaging / Scan',
     description: 'Radiographic examination of the chest, lungs, and heart',
-    sampleRequired: 'Radiology Imaging',
+    sampleRequired: 'N/A',
+    defaultPrice: 500,
     turnaroundTime: '1 hour',
     defaultParameters: [
       { name: 'Lung Fields', value: 'Clear, no focal consolidation or effusion', unit: '', refRange: 'Clear lung fields', status: 'Normal' },
@@ -193,11 +261,28 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
     ],
   },
   {
+    id: 'LAB-USG-ABDOMEN',
+    testCode: 'LAB-USG-ABDOMEN',
+    name: 'Ultrasound Abdomen & Pelvis (USG)',
+    category: 'Imaging / Scan',
+    description: 'High frequency sound waves imaging of abdominal organs',
+    sampleRequired: 'N/A',
+    defaultPrice: 1200,
+    turnaroundTime: '2 hours',
+    defaultParameters: [
+      { name: 'Liver', value: 'Normal size and echo texture, no focal lesion', unit: '', refRange: 'Normal', status: 'Normal' },
+      { name: 'Gallbladder', value: 'Well distended, no calculi or wall thickening', unit: '', refRange: 'Normal', status: 'Normal' },
+      { name: 'Kidneys', value: 'Both kidneys normal size and position', unit: '', refRange: 'Normal', status: 'Normal' },
+    ],
+  },
+  {
     id: 'LAB-ECG',
+    testCode: 'LAB-ECG',
     name: '12-Lead Electrocardiogram (ECG)',
     category: 'Cardiac',
     description: 'Records electrical activity of the heart',
-    sampleRequired: 'Cardiology Diagnostics',
+    sampleRequired: 'N/A',
+    defaultPrice: 350,
     turnaroundTime: '30 mins',
     defaultParameters: [
       { name: 'Rhythm', value: 'Normal Sinus Rhythm', unit: '', refRange: 'Normal Sinus', status: 'Normal' },
@@ -208,24 +293,26 @@ export const LAB_TESTS_CATALOG: LabTestCatalogItem[] = [
     ],
   },
   {
-    id: 'LAB-USG-ABDOMEN',
-    name: 'Ultrasound Abdomen & Pelvis (USG)',
-    category: 'Imaging',
-    description: 'High frequency sound waves imaging of abdominal organs',
-    sampleRequired: 'Ultrasound (Full Bladder)',
-    turnaroundTime: '2 hours',
+    id: 'LAB-CT-SCAN',
+    testCode: 'LAB-CT-SCAN',
+    name: 'CT Scan (Brain / Chest / Abdomen)',
+    category: 'Imaging / Scan',
+    description: 'Cross-sectional computed tomography diagnostic scan',
+    sampleRequired: 'N/A',
+    defaultPrice: 2800,
+    turnaroundTime: '3 hours',
     defaultParameters: [
-      { name: 'Liver', value: 'Normal size and echo texture, no focal lesion', unit: '', refRange: 'Normal', status: 'Normal' },
-      { name: 'Gallbladder', value: 'Well distended, no calculi or wall thickening', unit: '', refRange: 'Normal', status: 'Normal' },
-      { name: 'Kidneys', value: 'Both kidneys normal size and position', unit: '', refRange: 'Normal', status: 'Normal' },
+      { name: 'Radiology Impression', value: 'Normal study, no acute intracranial or parenchymal abnormality', unit: '', refRange: 'Normal', status: 'Normal' },
     ],
   },
   {
     id: 'LAB-SERUM-ELEC',
+    testCode: 'LAB-SERUM-ELEC',
     name: 'Serum Electrolytes (Na+, K+, Cl-)',
-    category: 'Blood Tests',
+    category: 'Blood',
     description: 'Sodium, Potassium, Chloride evaluation',
-    sampleRequired: 'Serum',
+    sampleRequired: 'Blood (Serum)',
+    defaultPrice: 450,
     turnaroundTime: '1 hour',
     defaultParameters: [
       { name: 'Sodium (Na+)', value: '139', unit: 'mEq/L', refRange: '136 - 145', status: 'Normal' },

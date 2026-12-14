@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useEMR } from '../../store/emrContext';
+import { useAdmin } from '../../store/adminContext';
 import { SmartAutocomplete } from '../autocomplete/SmartAutocomplete';
 import { SearchableSelect } from '../common/SearchableSelect';
 import { LAB_TESTS_CATALOG } from '../../data/labTests';
@@ -22,6 +23,7 @@ export const LaboratoryView: React.FC = () => {
     updateLabOrder,
     setPrintDoc,
   } = useEMR();
+  const { labTests } = useAdmin();
 
   const [activeTab, setActiveTab] = useState<'pending' | 'completed'>('pending');
   const [editingOrder, setEditingOrder] = useState<{
@@ -48,12 +50,16 @@ export const LaboratoryView: React.FC = () => {
   const displayLabs = activeTab === 'pending' ? pendingLabs : completedLabs;
 
   const handleOpenResultsModal = (patientId: string, order: LabOrder) => {
-    // If results already exist, use them; else pull catalog defaults
+    const managedMatch = labTests.find(
+      (t) => t.name.toLowerCase() === order.testName.toLowerCase()
+    );
     const catalogItem = LAB_TESTS_CATALOG.find((t) => t.name === order.testName);
     const initialResults: LabTestResultField[] =
       order.results && order.results.length > 0
         ? order.results
-        : catalogItem?.defaultParameters || [
+        : (managedMatch?.defaultParameters && managedMatch.defaultParameters.length > 0
+            ? managedMatch.defaultParameters
+            : catalogItem?.defaultParameters) || [
             { name: 'Result', value: 'Normal', unit: '', refRange: 'Normal', status: 'Normal' },
           ];
 

@@ -65,8 +65,10 @@ const PRE_CONSULTATION_STATUSES: PatientStatus[] = [
 ];
 
 const COMPLETED_CHECKUP_STATUSES: PatientStatus[] = [
+  'READY_FOR_CHECKOUT',
   'DISCHARGED',
   'COMPLETED',
+  'CHECKED_OUT',
   'PHARMACY_PENDING',
   'PHARMACY_READY',
   'LAB_ORDERED',
@@ -77,8 +79,11 @@ const COMPLETED_CHECKUP_STATUSES: PatientStatus[] = [
 
 const getConsultationOutcomeLabel = (status: PatientStatus): string => {
   switch (status) {
+    case 'READY_FOR_CHECKOUT':
+      return 'Checkup Complete · Ready for FD Check-Out';
     case 'DISCHARGED':
     case 'COMPLETED':
+    case 'CHECKED_OUT':
       return 'Checkup Complete · Discharged';
     case 'PHARMACY_PENDING':
     case 'PHARMACY_READY':

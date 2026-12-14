@@ -490,6 +490,36 @@ export async function apiPublishPrice(priceData: any) {
   });
 }
 
+// 12b. Dedicated Lab & Diagnostic Tests Catalogue
+export async function apiGetLabTestsCatalog(hospitalId?: string, activeOnly = false) {
+  const qs = new URLSearchParams();
+  if (hospitalId) qs.set('hospitalId', hospitalId);
+  if (activeOnly) qs.set('activeOnly', '1');
+  const query = qs.toString();
+  return request(`lab_tests_catalog.php${query ? `?${query}` : ''}`);
+}
+
+export async function apiCreateLabTestCatalog(test: any) {
+  return request('lab_tests_catalog.php?action=create', {
+    method: 'POST',
+    body: JSON.stringify(test),
+  });
+}
+
+export async function apiUpdateLabTestCatalog(test: any) {
+  return request('lab_tests_catalog.php?action=update', {
+    method: 'POST',
+    body: JSON.stringify(test),
+  });
+}
+
+export async function apiDeleteLabTestCatalog(idOrCode: { id?: string; testCode?: string; hospitalId?: string }) {
+  return request('lab_tests_catalog.php?action=delete', {
+    method: 'POST',
+    body: JSON.stringify(idOrCode),
+  });
+}
+
 // 13. Appointments & Synchronized Notifications
 export async function apiGetAppointments(hospitalId?: string) {
   const qs = hospitalId ? `?hospitalId=${encodeURIComponent(hospitalId)}` : '';

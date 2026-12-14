@@ -412,9 +412,10 @@ try {
         }
     }
 
+    $isExternalReferral = ($nextRoute === 'REFERRAL') && (($data['referral']['referralMode'] ?? 'INTERNAL') === 'EXTERNAL');
     $shouldSendToPharmacy = !empty($data['prescriptions']) && is_array($data['prescriptions']) && (
         $nextRoute === 'PHARMACY' ||
-        (($nextRoute === 'DISCHARGE' || $nextRoute === 'FOLLOW_UP') && !$isAlreadyPharmacyLocked)
+        (($nextRoute === 'DISCHARGE' || $nextRoute === 'FOLLOW_UP' || $isExternalReferral) && !$isAlreadyPharmacyLocked)
     );
 
     if (!$isAlreadyPharmacyLocked) {
@@ -637,7 +638,7 @@ try {
         ]);
     }
 
-    // 8. Update Decoupled Visit Status, Pharmacy Status & Referral Routing
+    // 8. Update Decoupled Visit Status, Pharmacy Status & Referral Routing (Universal Loop Closure -> READY_FOR_CHECKOUT)
     $currentVisitStatus = !empty($patientLockRow['visit_status'])
         ? (string)$patientLockRow['visit_status']
         : (string)($patientLockRow['status'] ?? 'IN_CONSULTATION');
@@ -645,29 +646,39 @@ try {
         ? (string)$patientLockRow['pharmacy_status']
         : 'NONE';
 
+    $resolvedPharmStatus = $currentPharmStatus;
+    if ($shouldSendToPharmacy && ($resolvedPharmStatus === 'NONE' || $resolvedPharmStatus === '')) {
+        $resolvedPharmStatus = 'PHARMACY_PENDING';
+    }
+
+    $stmtLabPending = $pdo->prepare('SELECT COUNT(*) FROM lab_orders WHERE patient_id = :pid AND status != "Completed"');
+    $stmtLabPending->execute([':pid' => $patientId]);
+    $hasPendingLabs = ((int)$stmtLabPending->fetchColumn()) > 0;
+    $hasOpenPharm = in_array($resolvedPharmStatus, ['PHARMACY_PENDING', 'PHARMACY_READY'], true);
+
     $newVisitStatus = $currentVisitStatus ?: 'IN_CONSULTATION';
-    if ($nextRoute === 'DISCHARGE') {
-        $newVisitStatus = 'DISCHARGED';
-    } elseif ($nextRoute === 'LAB') {
+    if ($nextRoute === 'LAB') {
         $newVisitStatus = 'IN_LAB';
-    } elseif ($nextRoute === 'FOLLOW_UP') {
-        $newVisitStatus = 'FOLLOW_UP_SCHEDULED';
-    } elseif ($nextRoute === 'REFERRAL') {
-        $newVisitStatus = 'REFERRED_WAITING';
     } elseif ($nextRoute === 'PHARMACY') {
-        // Sending Rx to Pharmacy keeps consultation visit open until Doctor completes Outcome & Closure
-        if (in_array($currentVisitStatus, ['WAITING_FOR_DOCTOR', 'REGISTERED', 'WAITING_FOR_NURSE', 'TRIAGE_IN_PROGRESS', 'LAB_REPORT_READY', 'LAB_COMPLETED', 'REFERRED_WAITING', ''], true)) {
-            $newVisitStatus = 'IN_CONSULTATION';
+        $newVisitStatus = $hasPendingLabs ? 'IN_LAB' : 'PHARMACY_PENDING';
+    } elseif ($nextRoute === 'REFERRAL') {
+        if ($isExternalReferral) {
+            $newVisitStatus = $hasOpenPharm ? 'PHARMACY_PENDING' : 'READY_FOR_CHECKOUT';
+        } else {
+            $newVisitStatus = 'WAITING_FOR_DOCTOR';
+        }
+    } elseif ($nextRoute === 'DISCHARGE' || $nextRoute === 'FOLLOW_UP') {
+        if ($hasPendingLabs) {
+            $newVisitStatus = 'IN_LAB';
+        } elseif ($hasOpenPharm) {
+            $newVisitStatus = 'PHARMACY_PENDING';
+        } else {
+            $newVisitStatus = 'READY_FOR_CHECKOUT';
         }
     } elseif ($nextRoute === 'NONE') {
         if (in_array($currentVisitStatus, ['WAITING_FOR_DOCTOR', ''], true)) {
             $newVisitStatus = 'IN_CONSULTATION';
         }
-    }
-
-    $resolvedPharmStatus = $currentPharmStatus;
-    if ($shouldSendToPharmacy && ($resolvedPharmStatus === 'NONE' || $resolvedPharmStatus === '')) {
-        $resolvedPharmStatus = 'PHARMACY_PENDING';
     }
 
     $patColsNow = getTableColumns($pdo, 'patients', true);
@@ -686,7 +697,7 @@ try {
         $patUpdates[] = 'active_visit_id = :vid';
         $patParams[':vid'] = $consultationUid;
     }
-    if ($nextRoute === 'REFERRAL' && !empty($data['referral']) && !empty($data['referral']['department'])) {
+    if ($nextRoute === 'REFERRAL' && !$isExternalReferral && !empty($data['referral']) && !empty($data['referral']['department'])) {
         $ref = $data['referral'];
         $patUpdates[] = 'department = :refDept';
         $patParams[':refDept'] = trim((string)$ref['department']);

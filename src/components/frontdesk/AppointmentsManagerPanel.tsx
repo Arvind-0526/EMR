@@ -68,6 +68,7 @@ export const AppointmentsManagerPanel: React.FC<AppointmentsManagerPanelProps> =
     setSelectedPatientId,
     updateAppointment,
     updateAppointmentStatus,
+    updatePatientStatus,
   } = useEMR();
 
   const [statusFilter, setStatusFilter] = useState<'ALL' | AppointmentStatus>('ALL');
@@ -461,14 +462,27 @@ export const AppointmentsManagerPanel: React.FC<AppointmentsManagerPanelProps> =
                     </select>
 
                     {appt.status === 'Scheduled' && (
-                      <button
-                        type="button"
-                        onClick={() => updateAppointmentStatus(appt.id, 'Checked In')}
-                        className="px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <UserCheck className="w-3.5 h-3.5" />
-                        <span>Check In</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => updateAppointmentStatus(appt.id, 'Checked In')}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <UserCheck className="w-3.5 h-3.5" />
+                          <span>Check In</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            updateAppointmentStatus(appt.id, 'Checked In', 'Appointment checked in directly to Doctor');
+                            updatePatientStatus(appt.patientId, 'WAITING_FOR_DOCTOR', 'Appointment routed directly to Doctor queue');
+                          }}
+                          className="px-2.5 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                          title="Skip Triage & Send Scheduled Appointment Directly to Doctor Queue"
+                        >
+                          <span>Direct to Doctor</span>
+                        </button>
+                      </>
                     )}
 
                     <button

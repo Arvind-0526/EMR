@@ -32,6 +32,7 @@ const WAITING_DOCTOR_STATUSES: Patient['status'][] = [
 ];
 
 const COMPLETED_TODAY_STATUSES: Patient['status'][] = [
+  'READY_FOR_CHECKOUT',
   'DISCHARGED',
   'CLINICAL_COMPLETE',
   'CHECKED_OUT',
@@ -56,6 +57,8 @@ const getQueueBadge = (status: Patient['status']): { label: string; cls: string 
     case 'LAB_ORDERED':
     case 'LAB_PROCESSING':
       return { label: 'In Lab', cls: 'bg-teal-50 text-teal-700 border-teal-200' };
+    case 'READY_FOR_CHECKOUT':
+      return { label: 'Ready for FD Check-Out', cls: 'bg-blue-50 text-blue-700 border-blue-200' };
     case 'PHARMACY_PENDING':
     case 'PHARMACY_READY':
     case 'DISCHARGED':

@@ -50,6 +50,9 @@ export const MainDashboard: React.FC = () => {
       p.status === 'REFERRED_WAITING'
   ).length;
   const inConsultation = patients.filter((p) => p.status === 'IN_CONSULTATION').length;
+  const readyForCheckoutCount = patients.filter(
+    (p) => p.status === 'READY_FOR_CHECKOUT' || p.visitStatus === 'READY_FOR_CHECKOUT'
+  ).length;
   const completedToday = patients.filter(
     (p) =>
       p.status === 'DISCHARGED' ||
@@ -137,9 +140,11 @@ export const MainDashboard: React.FC = () => {
         </div>
 
         <div className="bg-white border border-slate-200 rounded-md p-3">
-          <div className="text-[11px] font-medium text-slate-500">Completed</div>
+          <div className="text-[11px] font-medium text-slate-500">Checked Out</div>
           <div className="text-2xl font-bold text-emerald-600 font-mono mt-0.5">{completedToday}</div>
-          <div className="text-[10px] text-slate-400 mt-1">Discharged Home</div>
+          <div className="text-[10px] text-slate-400 mt-1">
+            {readyForCheckoutCount > 0 ? `${readyForCheckoutCount} at FD Billing` : 'Discharged Home'}
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-md p-3">

@@ -14,6 +14,7 @@ import { RolesPermissionsView } from './components/admin/RolesPermissionsView';
 import { DepartmentsView } from './components/admin/DepartmentsView';
 import { DoctorsManagementView } from './components/admin/DoctorsManagementView';
 import { ServiceCatalogueView } from './components/admin/ServiceCatalogueView';
+import { LabTestsCatalogueView } from './components/admin/LabTestsCatalogueView';
 import { PricingManagementView } from './components/admin/PricingManagementView';
 import { PharmacyStockImportView } from './components/admin/PharmacyStockImportView';
 import { LoginHistoryView } from './components/admin/LoginHistoryView';
@@ -99,6 +100,9 @@ const AppContent: React.FC = () => {
     }
     if (currentRoute === '/admin/services') {
       return <ServiceCatalogueView />;
+    }
+    if (currentRoute === '/admin/lab-tests') {
+      return <LabTestsCatalogueView />;
     }
     if (currentRoute === '/admin/pricing') {
       return <PricingManagementView />;

@@ -9,6 +9,7 @@ import {
   LoginEvent,
   HospitalSettings,
   CustomRole,
+  ManagedLabTest,
 } from '../types/admin';
 import { useAuth } from './authContext';
 import { useEMR } from './emrContext';
@@ -17,6 +18,30 @@ import {
   buildDefaultDepartmentsForHospital,
   mergeMissingDefaultDepartments,
 } from '../data/defaultDepartments';
+import { LAB_TESTS_CATALOG } from '../data/labTests';
+
+const buildDefaultLabTestsForHospital = (
+  hospitalId: string,
+  currencyCode = 'INR'
+): ManagedLabTest[] => {
+  const today = new Date().toISOString().slice(0, 10);
+  return LAB_TESTS_CATALOG.map((item) => ({
+    id: `labcat-${hospitalId}-${item.testCode}`,
+    testCode: item.testCode,
+    name: item.name,
+    category: item.category,
+    sampleType: item.sampleRequired,
+    price: item.defaultPrice,
+    currencyCode,
+    turnaroundTime: item.turnaroundTime,
+    description: item.description,
+    isActive: true,
+    defaultParameters: item.defaultParameters,
+    hospitalId,
+    createdAt: today,
+    updatedAt: today,
+  }));
+};
 
 interface AdminContextType {
   // Departments
@@ -36,6 +61,16 @@ interface AdminContextType {
   ) => BillableService;
   updateService: (id: string, updates: Partial<BillableService>) => void;
   toggleServiceStatus: (id: string) => void;
+
+  // Dedicated Lab & Diagnostics Catalogue
+  labTests: ManagedLabTest[];
+  addLabTest: (
+    test: Omit<ManagedLabTest, 'id' | 'createdAt' | 'updatedAt' | 'hospitalId' | 'currencyCode'>
+  ) => ManagedLabTest;
+  updateLabTest: (id: string, updates: Partial<ManagedLabTest>) => void;
+  deleteLabTest: (id: string) => void;
+  toggleLabTestStatus: (id: string) => void;
+  seedDefaultLabTestsForHospital: (hospitalId: string) => void;
 
   // Pricing Engine
   priceVersions: ServicePriceVersion[];
@@ -165,6 +200,14 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return INITIAL_SERVICES;
   });
 
+  const [labTests, setLabTests] = useState<ManagedLabTest[]>(() => {
+    try {
+      const saved = localStorage.getItem(`${STORAGE_KEY_ADMIN}_lab_tests`);
+      if (saved) return JSON.parse(saved);
+    } catch (e) {}
+    return [];
+  });
+
   const [priceVersions, setPriceVersions] = useState<ServicePriceVersion[]>(() => {
     try {
       const saved = localStorage.getItem(`${STORAGE_KEY_ADMIN}_prices`);
@@ -277,6 +320,7 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     try {
       localStorage.setItem(`${STORAGE_KEY_ADMIN}_depts`, JSON.stringify(departments));
       localStorage.setItem(`${STORAGE_KEY_ADMIN}_services`, JSON.stringify(services));
+      localStorage.setItem(`${STORAGE_KEY_ADMIN}_lab_tests`, JSON.stringify(labTests));
       localStorage.setItem(`${STORAGE_KEY_ADMIN}_prices`, JSON.stringify(priceVersions));
       localStorage.setItem(`${STORAGE_KEY_ADMIN}_staff`, JSON.stringify(staffProfiles));
       localStorage.setItem(`${STORAGE_KEY_ADMIN}_doctors`, JSON.stringify(doctorProfiles));
@@ -294,7 +338,7 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } catch (e) {
       console.warn('Failed to sync admin store to localStorage', e);
     }
-  }, [departments, services, priceVersions, staffProfiles, doctorProfiles, roles, loginEvents, settings, currentUser]);
+  }, [departments, services, labTests, priceVersions, staffProfiles, doctorProfiles, roles, loginEvents, settings, currentUser]);
 
   // Helper to apply a hospital_instances record cleanly into HospitalSettings
   const applyHospitalRecordToSettings = (base: HospitalSettings, matchedHosp: any): HospitalSettings => ({
@@ -438,6 +482,26 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   }, [currentUser?.id, currentUser?.hospitalId, currentUser?.role]);
 
+  // Ensure every hospital starts with pre-populated default Lab Tests once
+  useEffect(() => {
+    if (!currentUser || currentUser.role === 'Super Admin') return;
+    const activeHospId = currentUser.hospitalId || 'HOSP-001';
+    const seededKey = `${STORAGE_KEY_ADMIN}_lab_seeded_${activeHospId}`;
+    const alreadySeeded = localStorage.getItem(seededKey) === '1';
+    setLabTests((prev) => {
+      const hasAny = prev.some((lt) =>
+        lt.hospitalId ? lt.hospitalId === activeHospId : activeHospId === 'HOSP-001'
+      );
+      if (!hasAny && !alreadySeeded) {
+        try {
+          localStorage.setItem(seededKey, '1');
+        } catch (e) {}
+        return [...prev, ...buildDefaultLabTestsForHospital(activeHospId, settings.currencyCode || 'INR')];
+      }
+      return prev;
+    });
+  }, [currentUser?.id, currentUser?.hospitalId, currentUser?.role, settings.currencyCode]);
+
   // Sync with PHP Backend (strictly scoped to current hospital)
   const syncWithBackend = async () => {
     if (!currentUser || currentUser.role === 'Super Admin') return;
@@ -469,6 +533,33 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setServices((prev) => [
           ...prev.filter((item) => (item.hospitalId || 'HOSP-001') !== activeHospId),
           ...tenantServices,
+        ]);
+      }
+
+      const labRes = await api.apiGetLabTestsCatalog(activeHospId);
+      if (labRes && labRes.success && Array.isArray(labRes.labTests) && labRes.labTests.length > 0) {
+        const tenantLabTests: ManagedLabTest[] = labRes.labTests.map((lt: any) => ({
+          id: String(lt.id),
+          testCode: lt.testCode || lt.test_code,
+          name: lt.name,
+          category: lt.category || 'Blood',
+          sampleType: lt.sampleType || lt.sample_type || 'Blood',
+          price: Number(lt.price) || 0,
+          currencyCode: settings.currencyCode || lt.currencyCode || lt.currency_code || 'INR',
+          turnaroundTime: lt.turnaroundTime || lt.turnaround_time || '',
+          description: lt.description || '',
+          defaultParameters: Array.isArray(lt.defaultParameters) ? lt.defaultParameters : [],
+          isActive: Boolean(lt.isActive ?? lt.is_active ?? true),
+          hospitalId: lt.hospitalId || lt.hospital_id || activeHospId,
+          createdAt: lt.createdAt || lt.created_at || new Date().toISOString().slice(0, 10),
+          updatedAt: lt.updatedAt || lt.updated_at || new Date().toISOString().slice(0, 10),
+        }));
+        try {
+          localStorage.setItem(`${STORAGE_KEY_ADMIN}_lab_seeded_${activeHospId}`, '1');
+        } catch (e) {}
+        setLabTests((prev) => [
+          ...prev.filter((item) => (item.hospitalId || 'HOSP-001') !== activeHospId),
+          ...tenantLabTests,
         ]);
       }
 
@@ -731,6 +822,139 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     addAuditLog(
       nextState ? 'Service Activated' : 'Service Deactivated',
       `${svc.name} (${svc.serviceCode}) marked ${nextState ? 'ACTIVE' : 'INACTIVE'}`
+    );
+  };
+
+  // 2b. Dedicated Lab Tests CRUD
+  const seedDefaultLabTestsForHospital = (hospitalId: string) => {
+    if (!hospitalId) return;
+    const matchedHosp = getProvisionedHospitalRecord(hospitalId, currentUser?.username, currentUser?.email);
+    const lockedCurrencyCode = matchedHosp?.currencyCode || settings.currencyCode || 'INR';
+    setLabTests((prev) => {
+      const existingCodes = new Set(
+        prev
+          .filter((lt) => (lt.hospitalId ? lt.hospitalId === hospitalId : hospitalId === 'HOSP-001'))
+          .map((lt) => lt.testCode.toLowerCase())
+      );
+      const defaults = buildDefaultLabTestsForHospital(hospitalId, lockedCurrencyCode).filter(
+        (d) => !existingCodes.has(d.testCode.toLowerCase())
+      );
+      return defaults.length > 0 ? [...prev, ...defaults] : prev;
+    });
+    try {
+      localStorage.setItem(`${STORAGE_KEY_ADMIN}_lab_seeded_${hospitalId}`, '1');
+    } catch (e) {}
+  };
+
+  const addLabTest = (
+    test: Omit<ManagedLabTest, 'id' | 'createdAt' | 'updatedAt' | 'hospitalId' | 'currencyCode'>
+  ): ManagedLabTest => {
+    const today = new Date().toISOString().slice(0, 10);
+    const activeHospId = currentUser?.hospitalId || 'HOSP-001';
+    const matchedHosp = getProvisionedHospitalRecord(activeHospId, currentUser?.username, currentUser?.email);
+    const lockedCurrencyCode = matchedHosp?.currencyCode || settings.currencyCode || 'INR';
+    const tempId = `labcat-${Date.now()}`;
+    const cleanCode =
+      test.testCode?.trim() ||
+      `LAB-${test.name
+        .replace(/[^A-Za-z0-9]/g, '')
+        .toUpperCase()
+        .slice(0, 6)}-${String(labTests.length + 1).padStart(2, '0')}`;
+
+    const newTest: ManagedLabTest = {
+      ...test,
+      testCode: cleanCode,
+      price: Math.max(0, Number(test.price) || 0),
+      currencyCode: lockedCurrencyCode,
+      hospitalId: activeHospId,
+      id: tempId,
+      createdAt: today,
+      updatedAt: today,
+    };
+
+    setLabTests((prev) => [...prev, newTest]);
+    try {
+      localStorage.setItem(`${STORAGE_KEY_ADMIN}_lab_seeded_${activeHospId}`, '1');
+    } catch (e) {}
+    addAuditLog(
+      'Lab Test Created',
+      `Added lab test ${newTest.name} (${newTest.testCode}) [${newTest.category} · ${newTest.sampleType}] at ${lockedCurrencyCode} ${newTest.price}`
+    );
+    api
+      .apiCreateLabTestCatalog(newTest)
+      .then((res) => {
+        if (res && res.success && res.id) {
+          setLabTests((prev) =>
+            prev.map((lt) => (lt.id === tempId ? { ...lt, id: String(res.id) } : lt))
+          );
+        }
+      })
+      .catch(() => {});
+    return newTest;
+  };
+
+  const updateLabTest = (id: string, updates: Partial<ManagedLabTest>) => {
+    const existing = labTests.find((lt) => lt.id === id && belongsToHospital(lt.hospitalId));
+    if (!existing) return;
+    const { currencyCode: _ignoredCurr, hospitalId: _ignoredHosp, ...safeUpdates } = updates;
+    const nextPrice =
+      safeUpdates.price !== undefined ? Math.max(0, Number(safeUpdates.price) || 0) : existing.price;
+
+    setLabTests((prev) =>
+      prev.map((lt) =>
+        lt.id === id && belongsToHospital(lt.hospitalId)
+          ? {
+              ...lt,
+              ...safeUpdates,
+              price: nextPrice,
+              updatedAt: new Date().toISOString().slice(0, 10),
+            }
+          : lt
+      )
+    );
+    addAuditLog(
+      'Lab Test Updated',
+      `Updated lab test "${safeUpdates.name || existing.name}" (${existing.testCode})`
+    );
+    api
+      .apiUpdateLabTestCatalog({
+        id,
+        testCode: existing.testCode,
+        hospitalId: existing.hospitalId || currentUser?.hospitalId || 'HOSP-001',
+        ...safeUpdates,
+        price: nextPrice,
+      })
+      .catch(() => {});
+  };
+
+  const deleteLabTest = (id: string) => {
+    const existing = labTests.find((lt) => lt.id === id && belongsToHospital(lt.hospitalId));
+    if (!existing) return;
+    const activeHospId = existing.hospitalId || currentUser?.hospitalId || 'HOSP-001';
+    setLabTests((prev) =>
+      prev.filter((lt) => !(lt.id === id && belongsToHospital(lt.hospitalId)))
+    );
+    addAuditLog(
+      'Lab Test Deleted',
+      `Removed lab test "${existing.name}" (${existing.testCode}) from catalogue`
+    );
+    api
+      .apiDeleteLabTestCatalog({
+        id,
+        testCode: existing.testCode,
+        hospitalId: activeHospId,
+      })
+      .catch(() => {});
+  };
+
+  const toggleLabTestStatus = (id: string) => {
+    const existing = labTests.find((lt) => lt.id === id && belongsToHospital(lt.hospitalId));
+    if (!existing) return;
+    const nextState = !existing.isActive;
+    updateLabTest(id, { isActive: nextState });
+    addAuditLog(
+      nextState ? 'Lab Test Activated' : 'Lab Test Deactivated',
+      `Lab test "${existing.name}" marked ${nextState ? 'ACTIVE' : 'INACTIVE'}`
     );
   };
 
@@ -1009,6 +1233,13 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return s.hospitalId === currentHospitalId;
       });
 
+  const scopedLabTests = isSuperAdmin
+    ? []
+    : labTests.filter((lt) => {
+        if (!lt.hospitalId) return currentHospitalId === 'HOSP-001';
+        return lt.hospitalId === currentHospitalId;
+      });
+
   const scopedPriceVersions = isSuperAdmin
     ? []
     : priceVersions.filter((p) => {
@@ -1083,6 +1314,12 @@ export const AdminProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         addService,
         updateService,
         toggleServiceStatus,
+        labTests: scopedLabTests,
+        addLabTest,
+        updateLabTest,
+        deleteLabTest,
+        toggleLabTestStatus,
+        seedDefaultLabTestsForHospital,
         priceVersions: scopedPriceVersions,
         publishPriceVersion,
         getPriceHistoryForService,

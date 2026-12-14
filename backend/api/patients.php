@@ -385,6 +385,8 @@ function getFormattedPatient($pdo, $patientId)
         'emergencyContact' => $p['emergency_contact'] ?? '',
         'registeredAt' => $p['registered_at'],
         'registeredBy' => $p['registered_by'],
+        'checkedOutAt' => $p['checked_out_at'] ?? null,
+        'billing' => !empty($p['billing_json']) ? (json_decode($p['billing_json'], true) ?: null) : null,
         'status' => $p['status'],
         'visitStatus' => $resolvedVisitStatus,
         'pharmacyStatus' => $resolvedPharmStatus,
@@ -593,6 +595,8 @@ if ($method === 'PUT') {
         'emergencyContact' => 'emergency_contact',
         'status' => 'status',
         'visitStatus' => 'visit_status',
+        'checkedOutAt' => 'checked_out_at',
+        'billing' => 'billing_json',
         'pharmacyStatus' => 'pharmacy_status',
         'activeVisitId' => 'active_visit_id',
         'assignedDoctorId' => 'assigned_doctor_id',
@@ -622,8 +626,8 @@ if ($method === 'PUT') {
             $val = (int) $val;
         } elseif ($dbCol === 'dob' || $dbCol === 'appointment_date' || $dbCol === 'appointment_time') {
             $val = ($val !== null && trim((string) $val) !== '') ? trim((string) $val) : null;
-        } elseif ($dbCol === 'symptoms') {
-            $val = is_array($val) ? json_encode($val) : (string) $val;
+        } elseif ($dbCol === 'symptoms' || $dbCol === 'billing_json') {
+            $val = is_array($val) || is_object($val) ? json_encode($val) : ($val === null ? null : (string) $val);
         } elseif (is_string($val)) {
             $val = trim($val);
         }

@@ -209,7 +209,9 @@ export const DoctorView: React.FC = () => {
     setPrintDoc,
   } = useEMR();
   const { currentUser, effectiveUser, effectiveRole, users } = useAuth();
-  const { departments: adminDepartments, doctorProfiles } = useAdmin();
+  const { departments: adminDepartments, doctorProfiles, labTests, settings } = useAdmin();
+  const activeLabTests = useMemo(() => labTests.filter((lt) => lt.isActive), [labTests]);
+  const currencySymbol = settings.currencySymbol || '₹';
 
   // Top-level navigation: defaults to 1. Queue / Waiting Room
   const [mainTab, setMainTab] = useState<MainDoctorTab>('queue');
@@ -252,6 +254,7 @@ export const DoctorView: React.FC = () => {
   const [referralSpecialistName, setReferralSpecialistName] = useState<string>('');
   const [referralReasons, setReferralReasons] = useState<string[]>([]);
   const [referralNotes, setReferralNotes] = useState<string>('');
+  const [referralMode, setReferralMode] = useState<'INTERNAL' | 'EXTERNAL'>('INTERNAL');
 
   // Discharge state (status starts empty — never auto-marked Cured)
   const [dischargeAdviceChips, setDischargeAdviceChips] = useState<string[]>([]);
@@ -361,6 +364,7 @@ export const DoctorView: React.FC = () => {
         WAITING_STATUSES.includes(p.status) &&
         vs !== 'DISCHARGED' &&
         vs !== 'CLINICAL_COMPLETE' &&
+        vs !== 'READY_FOR_CHECKOUT' &&
         vs !== 'CHECKED_OUT' &&
         vs !== 'IN_LAB' &&
         vs !== 'FOLLOW_UP_SCHEDULED'
@@ -455,12 +459,14 @@ export const DoctorView: React.FC = () => {
       setReferralSpecialistName(c.referral.specialistName || '');
       setReferralReasons(c.referral.reasons || []);
       setReferralNotes(c.referral.notes || '');
+      setReferralMode(c.referral.referralMode || 'INTERNAL');
     } else {
       setReferralDepartment('');
       setReferralSpecialistId('');
       setReferralSpecialistName('');
       setReferralReasons([]);
       setReferralNotes('');
+      setReferralMode('INTERNAL');
     }
 
     if (c?.discharge) {
@@ -624,15 +630,17 @@ export const DoctorView: React.FC = () => {
     setDiagnoses((prev) => prev.filter((_, i) => i !== index));
   };
 
-  // Lab order handlers
+  // Lab order handlers (only Active lab tests from Admin Lab Tests Catalogue)
   const handleAddLabOrderByName = (
     testName: string,
     urgency: 'Routine' | 'Stat' = 'Routine'
   ) => {
     const trimmed = testName.trim();
     if (!trimmed) return;
-    const match = LAB_TESTS_CATALOG.find(
-      (t) => t.name.toLowerCase() === trimmed.toLowerCase()
+    const match = activeLabTests.find(
+      (t) =>
+        t.name.toLowerCase() === trimmed.toLowerCase() ||
+        t.testCode.toLowerCase() === trimmed.toLowerCase()
     );
 
     setLabOrders((prev) => {
@@ -661,14 +669,14 @@ export const DoctorView: React.FC = () => {
 
   const labTestOptions: AutocompleteOption[] = useMemo(
     () =>
-      LAB_TESTS_CATALOG.map((t) => ({
+      activeLabTests.map((t) => ({
         value: t.name,
         label: t.name,
-        category: t.category,
-        secondary: t.turnaroundTime,
+        category: `${t.category} · ${t.sampleType}`,
+        secondary: `${currencySymbol}${t.price.toFixed(0)} · ${t.turnaroundTime || 'Same day'}`,
         meta: t,
       })),
-    []
+    [activeLabTests, currencySymbol]
   );
 
   const handleCopyPrescriptionsFromEncounter = (items: PrescriptionItem[]) => {
@@ -733,6 +741,7 @@ export const DoctorView: React.FC = () => {
           reasons: referralReasons,
           notes: referralNotes.trim(),
           referredAt: new Date().toISOString(),
+          referralMode,
           status: draftStatus === 'DRAFT' ? 'Pending' : 'Sent',
           hospitalId: currentHospitalId,
         }
@@ -918,6 +927,7 @@ export const DoctorView: React.FC = () => {
       referralSpecialistName,
       referralReasons,
       referralNotes,
+      referralMode,
       dischargeStatus,
       dischargeAdviceChips,
       dischargeAdditionalInstructions,
@@ -1010,6 +1020,7 @@ export const DoctorView: React.FC = () => {
     referralDepartment,
     referralReasons,
     referralNotes,
+    referralMode,
     referralSpecialistName,
     dischargeStatus,
     dischargeAdviceChips,
@@ -1030,11 +1041,17 @@ export const DoctorView: React.FC = () => {
       lastSubmittedSignatureRef.current = sig;
 
       const routeMessages: Record<typeof targetRoute, string> = {
-        PHARMACY: `Rx locked & sent to Pharmacy (PHARMACY PENDING) for ${activePatient.name}. Continue to Outcome & Closure when ready.`,
-        LAB: `Diagnostic orders sent to Laboratory (IN LAB) for ${activePatient.name}. Patient moved from waiting queue.`,
-        FOLLOW_UP: `Follow-up scheduled (${followUpDate}) & consultation saved for ${activePatient.name}.`,
-        REFERRAL: `Referred to ${referralSpecialistName || referralDepartment} (${referralDepartment}) — same visit kept active.`,
-        DISCHARGE: `Outcome (${dischargeStatus || 'Discharged'}) saved & patient cleared from doctor queue for ${activePatient.name}.`,
+        PHARMACY: `Rx locked & sent to Pharmacy (PHARMACY PENDING) for ${activePatient.name}. Dispensing will route to Front Desk Check-Out.`,
+        LAB: `Diagnostic orders sent to Laboratory (IN LAB) for ${activePatient.name}. Patient will return to Doctor once reports are ready.`,
+        FOLLOW_UP: `Follow-up scheduled (${followUpDate}) & routed to Front Desk Check-Out for ${activePatient.name}.`,
+        REFERRAL:
+          referralMode === 'EXTERNAL'
+            ? `External referral prepared (${referralDepartment}) & routed to Front Desk Check-Out for ${activePatient.name}.`
+            : `Transferred internally to ${referralSpecialistName || referralDepartment} (${referralDepartment}) queue.`,
+        DISCHARGE:
+          prescriptions.length > 0 && activePatient.pharmacyStatus !== 'DISPENSED'
+            ? `Discharge saved & Rx sent to Pharmacy for ${activePatient.name}; Pharmacy dispense will route to Front Desk Check-Out.`
+            : `Clinical care complete (${dischargeStatus || 'Discharged'}) — ${activePatient.name} routed to Front Desk Check-Out.`,
       };
       showToast(routeMessages[targetRoute]);
       setConfirmSendState({ open: false });
@@ -1936,6 +1953,8 @@ export const DoctorView: React.FC = () => {
                       onToggleReferralReason={handleToggleReferralReason}
                       referralNotes={referralNotes}
                       onReferralNotesChange={setReferralNotes}
+                      referralMode={referralMode}
+                      onReferralModeChange={setReferralMode}
                       dischargeAdviceChips={dischargeAdviceChips}
                       onToggleDischargeAdviceChip={handleToggleDischargeAdviceChip}
                       dischargeAdditionalInstructions={dischargeAdditionalInstructions}
@@ -2195,7 +2214,20 @@ export const DoctorView: React.FC = () => {
                 <div className="flex items-center justify-between">
                   <span className="text-slate-500">Next Route:</span>
                   <span className="font-bold text-teal-800">
-                    {resolveIntendedRoute(confirmSendState.explicitRoute)}
+                    {(() => {
+                      const intended = resolveIntendedRoute(confirmSendState.explicitRoute);
+                      if (intended === 'DISCHARGE' || intended === 'FOLLOW_UP') {
+                        return prescriptions.length > 0 && activePatient.pharmacyStatus !== 'DISPENSED'
+                          ? `${intended} -> PHARMACY -> FRONT DESK CHECK-OUT`
+                          : `${intended} -> FRONT DESK CHECK-OUT`;
+                      }
+                      if (intended === 'REFERRAL') {
+                        return referralMode === 'EXTERNAL'
+                          ? 'EXTERNAL REFERRAL -> FRONT DESK CHECK-OUT'
+                          : 'INTERNAL SPECIALIST QUEUE';
+                      }
+                      return intended;
+                    })()}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">

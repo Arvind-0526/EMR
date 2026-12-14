@@ -88,7 +88,7 @@ if ($method === 'PUT') {
         $pendingCount = (int)$stmtPending->fetchColumn();
 
         $nextVisitStatus = ($status === 'Completed' && $pendingCount === 0)
-            ? 'LAB_REPORT_READY'
+            ? 'LAB_COMPLETED'
             : 'IN_LAB';
 
         $patCols = getTableColumns($pdo, 'patients', true);

@@ -47,6 +47,10 @@ export const PatientPipelineView: React.FC = () => {
       p.status === 'LAB_REPORT_READY'
   );
 
+  const readyCheckoutPatients = patients.filter(
+    (p) => p.status === 'READY_FOR_CHECKOUT' || p.visitStatus === 'READY_FOR_CHECKOUT'
+  );
+
   const dischargePatients = patients.filter(
     (p) =>
       p.status === 'DISCHARGED' ||
@@ -461,6 +465,72 @@ export const PatientPipelineView: React.FC = () => {
                 ))}
               </div>
             </div>
+          </div>
+
+          {/* Step 4: Universal Loop Convergence -> Front Desk Exit & Consolidated Billing */}
+          <div className="flex justify-center text-slate-400 pt-1">
+            <ArrowDown className="w-5 h-5" />
+          </div>
+
+          <div className="border-2 border-blue-300 rounded-md p-4 bg-blue-50/40">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <div className="flex items-center gap-3">
+                <div className="w-8 h-8 rounded bg-blue-600 text-white font-bold flex items-center justify-center text-xs">
+                  FD
+                </div>
+                <div>
+                  <div className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <span>4. Front Desk Exit Queue, Billing &amp; Records Handover</span>
+                    <span className="text-xs px-2 py-0.2 bg-blue-100 text-blue-800 rounded font-semibold">
+                      {readyCheckoutPatients.length} Ready for Check-Out
+                    </span>
+                    <span className="text-xs px-2 py-0.2 bg-emerald-100 text-emerald-800 rounded font-semibold">
+                      {dischargePatients.length} Checked Out / Discharged
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-600 mt-0.5">
+                    Every clinical path (Consultation, Lab, Pharmacy, Specialist Referral, Follow-Up) converges here to settle consolidated bills, print reports, and complete Check-Out.
+                  </div>
+                </div>
+              </div>
+              <button
+                onClick={() => {
+                  if (isAdminPortalRole(currentUser?.role)) startRolePreview('Front Desk');
+                  else navigate('/front-desk/queue');
+                }}
+                className="text-xs font-semibold text-blue-700 hover:text-blue-900 flex items-center gap-1"
+              >
+                <span>Open Front Desk Exit Queue</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {readyCheckoutPatients.length > 0 && (
+              <div className="mt-3 pt-3 border-t border-blue-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {readyCheckoutPatients.map((p, idx) => (
+                  <div
+                    key={`${p.id || 'rco'}-${idx}`}
+                    onClick={() => handleOpenPatientInModule(p, '/front-desk/queue', 'Front Desk')}
+                    className="p-2 bg-white border border-blue-200 rounded hover:border-blue-500 cursor-pointer flex items-center justify-between text-xs"
+                  >
+                    <div>
+                      <div className="font-semibold text-slate-800 flex items-center gap-1.5">
+                        <span className="px-1.5 py-0.2 bg-blue-50 font-mono text-[10px] rounded font-bold text-blue-800">
+                          {p.token}
+                        </span>
+                        <span>{p.name}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        Dr. {p.doctor} · {p.department}
+                      </div>
+                    </div>
+                    <span className="text-[10px] text-blue-700 font-bold">
+                      Billing &amp; Exit →
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>

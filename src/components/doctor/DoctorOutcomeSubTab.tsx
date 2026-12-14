@@ -118,6 +118,8 @@ interface DoctorOutcomeSubTabProps {
   onToggleReferralReason: (reason: string) => void;
   referralNotes: string;
   onReferralNotesChange: (notes: string) => void;
+  referralMode: 'INTERNAL' | 'EXTERNAL';
+  onReferralModeChange: (mode: 'INTERNAL' | 'EXTERNAL') => void;
 
   // Discharge state
   dischargeAdviceChips: string[];
@@ -160,6 +162,8 @@ export const DoctorOutcomeSubTab: React.FC<DoctorOutcomeSubTabProps> = ({
   onToggleReferralReason,
   referralNotes,
   onReferralNotesChange,
+  referralMode,
+  onReferralModeChange,
   dischargeAdviceChips,
   onToggleDischargeAdviceChip,
   dischargeAdditionalInstructions,
@@ -414,6 +418,42 @@ export const DoctorOutcomeSubTab: React.FC<DoctorOutcomeSubTabProps> = ({
         {/* SECTION 2: Refer to Specialist */}
         {activeOutcomeSection === 'referral' && (
           <div className="space-y-4 pt-1">
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-2">
+                Referral Routing Mode
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => onReferralModeChange('INTERNAL')}
+                  className={`px-3 py-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                    referralMode === 'INTERNAL'
+                      ? 'bg-teal-700 text-white border-teal-700'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="text-xs font-bold">Internal Specialist Transfer</div>
+                  <div className={`text-[10px] ${referralMode === 'INTERNAL' ? 'text-teal-100' : 'text-slate-500'}`}>
+                    Routes directly to target specialist doctor queue (same visit)
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onReferralModeChange('EXTERNAL')}
+                  className={`px-3 py-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                    referralMode === 'EXTERNAL'
+                      ? 'bg-teal-700 text-white border-teal-700'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="text-xs font-bold">External / Exit Referral</div>
+                  <div className={`text-[10px] ${referralMode === 'EXTERNAL' ? 'text-teal-100' : 'text-slate-500'}`}>
+                    Sends to Front Desk Check-Out to print Referral Letter &amp; settle bill
+                  </div>
+                </button>
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
                 <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
@@ -526,6 +566,12 @@ export const DoctorOutcomeSubTab: React.FC<DoctorOutcomeSubTabProps> = ({
                   Referral prepared for <strong>{referralDepartment}</strong>
                   {referralSpecialistName ? ` · ${referralSpecialistName}` : ''}
                   {referralReasons.length > 0 ? ` (${referralReasons.join(', ')})` : ''}
+                  {' · '}
+                  <span className="font-semibold">
+                    {referralMode === 'EXTERNAL'
+                      ? 'Routes to Front Desk Check-Out & Referral Slip'
+                      : 'Routes directly to Specialist Doctor Queue'}
+                  </span>
                 </span>
               </div>
             )}
